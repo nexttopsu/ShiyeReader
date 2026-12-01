@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Android 17（API 37）起，targetSdk ≥ 37 的应用访问内网地址（扫码导入时的 192.168.x.x）
+         需要这个运行时权限，否则连接会在网络栈里被静默掐断、只表现为超时。
+         低版本系统会忽略这条声明。 -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
+    <!-- 扫码是可选用途，没有摄像头的设备也应该能装（手动输入链接仍可用） -->
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false" />
+
+    <!-- 扫码导入是纯本地场景：电脑/内网起的临时 HTTP 服务没有证书，因此放开明文；
+         应用只下载用户主动扫码得到的地址，不访问其他网络资源。 -->
+    <application
+        android:name=".ShiyeApplication"
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:largeHeap="true"
+        android:usesCleartextTraffic="true"
+        android:theme="@style/Theme.Shiye">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density|fontScale"
+            android:theme="@style/Theme.Shiye">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- 文件关联：在系统文件管理器中「打开方式」可以直接选到「拾页」 -->
+            <intent-filter
+                android:label="@string/open_with_shiye"
+                tools:ignore="AppLinkUrlError,IntentFilterUniqueDataAttributes">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:mimeType="application/x-sqlite3" />
+                <data android:scheme="content" android:mimeType="application/vnd.sqlite3" />
+                <data android:scheme="content" android:mimeType="application/octet-stream"
+                    android:pathPattern=".*\\.db" />
+                <data android:scheme="content" android:mimeType="application/octet-stream"
+                    android:pathPattern=".*\\.sqlite" />
+                <data android:scheme="content" android:mimeType="application/octet-stream"
+                    android:pathPattern=".*\\.sqlite3" />
+                <data android:scheme="content" android:mimeType="application/octet-stream"
+                    android:pathPattern=".*\\.db3" />
+                <data android:scheme="file" android:mimeType="*/*"
+                    android:pathPattern=".*\\.db" />
+                <data android:scheme="file" android:mimeType="*/*"
+                    android:pathPattern=".*\\.sqlite" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

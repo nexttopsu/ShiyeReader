@@ -1,0 +1,570 @@
+package com.shiye.reader.ui.articles
+
+import android.content.Intent
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberTopAppBarState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.shiye.reader.data.ArticleDetail
+import com.shiye.reader.data.FontScale
+import com.shiye.reader.data.Prefs
+import com.shiye.reader.data.TimeText
+import com.shiye.reader.ui.common.ErrorState
+import com.shiye.reader.ui.common.ShimmerBox
+import com.shiye.reader.ui.common.StatusLabel
+import com.shiye.reader.ui.theme.readingGap
+import com.shiye.reader.ui.theme.readingStyle
+import kotlinx.coroutines.launch
+import com.shiye.reader.ui.common.ShiyeIcons
+import com.shiye.reader.ui.html.Html
+import com.shiye.reader.ui.html.HtmlBlock
+import com.shiye.reader.ui.html.HtmlBody
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ArticleDetailScreen(
+    viewModel: DetailViewModel,
+    onBack: () -> Unit,
+    onRemoved: (Set<Long>) -> Unit
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val settings by Prefs.settings.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+    var confirmDelete by remember { mutableStateOf(false) }
+    var fontMenu by remember { mutableStateOf(false) }
+    val contentScroll = rememberScrollState()
+
+    // 悬浮操作条：向下阅读时收起，明确往回滑才浮现。
+    // 这里是按 dp 累计而不是按单帧像素判断 —— 原先阈值只有 4px（约 1.3dp），
+    // 手指在屏幕上轻微一抖、或者惯性滚动末尾被点停产生的回弹，都会把条子弹出来；
+    // 长文里滚动距离长、这类小位移更多，误触因此更明显。
+    var actionsVisible by remember { mutableStateOf(true) }
+    val density = LocalDensity.current
+    val revealAt = with(density) { 40.dp.toPx() }
+    val hideAt = with(density) { 28.dp.toPx() }
+    LaunchedEffect(contentScroll, revealAt, hideAt) {
+        var last = contentScroll.value
+        var lastMax = contentScroll.maxValue
+        var backward = 0f
+        var forward = 0f
+        snapshotFlow { contentScroll.value to contentScroll.maxValue }.collect { (value, max) ->
+            // 内容高度变了（切字号、正文图片加载完成）会让 value 被重新夹取，
+            // 那不是用户在往回滑，重置基准，别把它算进回滑距离里。
+            if (max != lastMax) {
+                lastMax = max
+                last = value
+                backward = 0f
+                forward = 0f
+                return@collect
+            }
+            val delta = (value - last).toFloat()
+            last = value
+            when {
+                // 首尾常驻：滚到顶或读到底不用回滑就能操作
+                value <= 2 || (max > 0 && value >= max - 2) -> {
+                    backward = 0f
+                    forward = 0f
+                    actionsVisible = true
+                }
+
+                delta > 0f -> {
+                    backward = 0f
+                    forward += delta
+                    if (forward >= hideAt) {
+                        actionsVisible = false
+                        forward = 0f
+                    }
+                }
+
+                delta < 0f -> {
+                    forward = 0f
+                    backward -= delta
+                    // 连续往回滑够 40dp（约一行正文）才认为是「想重读」，露出操作条
+                    if (backward >= revealAt) {
+                        actionsVisible = true
+                        backward = 0f
+                    }
+                }
+            }
+        }
+    }
+    val snackbarBottom by animateDpAsState(
+        targetValue = if (actionsVisible) 84.dp else 16.dp,
+        label = "snackbarBottom"
+    )
+
+    fun openOriginal(url: String?) {
+        if (url.isNullOrBlank()) {
+            scope.launch { snackbarHostState.showSnackbar("该文章没有原文链接") }
+            return
+        }
+        val uri = Uri.parse(url)
+        runCatching {
+            CustomTabsIntent.Builder()
+                .setShowTitle(true)
+                .build()
+                .launchUrl(context, uri)
+        }.onFailure {
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                .onFailure {
+                    scope.launch { snackbarHostState.showSnackbar("没有可用的浏览器") }
+                }
+        }
+    }
+
+    // 正文里的 <a> 与配图统一经由这里，走和「原文」按钮一致的 Custom Tabs
+    val linkHandler = remember {
+        object : UriHandler {
+            override fun openUri(uri: String) = openOriginal(uri)
+        }
+    }
+
+    LaunchedEffect(state.deleted) {
+        if (state.deleted) onBack()
+    }
+
+    LaunchedEffect(state.message) {
+        val message = state.message ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        viewModel.consumeMessage()
+    }
+
+    Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        containerColor = MaterialTheme.colorScheme.background,
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        topBar = {
+            LargeTopAppBar(
+                title = {
+                    // 折叠后顶部栏只有一行高度，标题过长时收成单行省略，避免换行挤在一起
+                    val collapsed = scrollBehavior.state.collapsedFraction > 0.5f
+                    Text(
+                        text = state.detail?.title ?: "文章",
+                        maxLines = if (collapsed) 1 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium)
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    Box {
+                        IconButton(onClick = { fontMenu = true }) {
+                            Icon(ShiyeIcons.FormatSize, contentDescription = "字号")
+                        }
+                        DropdownMenu(expanded = fontMenu, onDismissRequest = { fontMenu = false }) {
+                            FontScale.entries.forEach { scale ->
+                                DropdownMenuItem(
+                                    text = { Text("${scale.label}号字") },
+                                    leadingIcon = {
+                                        if (settings.fontScale == scale) {
+                                            Icon(
+                                                Icons.Outlined.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        } else {
+                                            Spacer(Modifier.size(18.dp))
+                                        }
+                                    },
+                                    onClick = {
+                                        viewModel.setFontScale(scale)
+                                        fontMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                scrollBehavior = scrollBehavior
+            )
+        },
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(bottom = snackbarBottom)
+            )
+        }
+    ) { padding ->
+        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+            when {
+                state.loading -> DetailSkeleton()
+                state.detail == null -> ErrorState(
+                    message = state.error ?: "文章不存在",
+                    onRetry = viewModel::load
+                )
+                else -> CompositionLocalProvider(LocalUriHandler provides linkHandler) {
+                    DetailContent(
+                        detail = state.detail!!,
+                        fontScale = settings.fontScale,
+                        scrollState = contentScroll
+                    )
+                }
+            }
+
+            // 悬浮操作条：不占布局高度，阅读时自动收起
+            if (state.detail != null) {
+                AnimatedVisibility(
+                    visible = actionsVisible,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                    exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 })
+                ) {
+                    DetailActionBar(
+                        hasUrl = !state.detail?.url.isNullOrBlank(),
+                        onOriginal = { openOriginal(state.detail?.url) },
+                        onCopy = {
+                            val url = state.detail?.url
+                            if (url.isNullOrBlank()) {
+                                scope.launch { snackbarHostState.showSnackbar("该文章没有原文链接") }
+                            } else {
+                                clipboard.setText(AnnotatedString(url))
+                                scope.launch { snackbarHostState.showSnackbar("链接已复制") }
+                            }
+                        },
+                        onDelete = { confirmDelete = true }
+                    )
+                }
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        val detail = state.detail
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除这篇文章？") },
+            text = {
+                Text(
+                    "「${detail?.title.orEmpty()}」将从数据库中永久删除，删除后只能通过撤销恢复一次。",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDelete = false
+                        viewModel.delete(onRemoved)
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailContent(
+    detail: ArticleDetail,
+    fontScale: FontScale,
+    scrollState: ScrollState
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .navigationBarsPadding()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 20.dp)
+    ) {
+        // 顶部信息条
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = detail.displaySite,
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.primary
+            )
+            detail.categoryName?.takeIf { it.isNotBlank() }?.let {
+                Text("·", style = MaterialTheme.typography.labelMedium, color = scheme.outline)
+                Text(it, style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+            }
+            detail.author?.takeIf { it.isNotBlank() }?.let {
+                Text("·", style = MaterialTheme.typography.labelMedium, color = scheme.outline)
+                Text(it, style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+            }
+            Text("·", style = MaterialTheme.typography.labelMedium, color = scheme.outline)
+            Text(
+                text = TimeText.absolute(detail.articleTime ?: detail.createdAt),
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurfaceVariant
+            )
+            StatusLabel(detail.detailStatus)
+        }
+
+        val extra = detail.extraPairs()
+        if (extra.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                extra.forEach { (key, value) ->
+                    Surface(
+                        color = scheme.surfaceContainer,
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = "$key · $value",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.5f))
+        Spacer(Modifier.height(18.dp))
+
+        // 正文：优先渲染 HTML。content 是采集器整理过的正文，若它本身是 HTML 就用它；
+        // 只有 content 是纯文本时才退回 rawHtml（rawHtml 抓的可能是整页，噪声更多）。
+        val htmlSource = remember(detail.id, detail.rawHtml, detail.content) {
+            detail.content?.takeIf { Html.looksLikeHtml(it) }
+                ?: detail.rawHtml?.takeIf { Html.looksLikeHtml(it) }
+        }
+        val blocks = remember(htmlSource, scheme.primary) {
+            htmlSource?.let { Html.parse(Html.bodyOf(it), scheme.primary, detail.url) }.orEmpty()
+        }
+        // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
+        val bodyBlocks = remember(blocks, detail.title) {
+            val first = blocks.firstOrNull()
+            if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
+                blocks.drop(1)
+            } else {
+                blocks
+            }
+        }
+        val paragraphs = detail.paragraphs
+        // 纯文本兜底分支的段间距要和 HtmlBody 保持一致，都按字号取 1em
+        val bodyStyle = readingStyle(fontScale.detailSp)
+        val gap = readingGap(bodyStyle)
+
+        when {
+            bodyBlocks.isNotEmpty() -> SelectionContainer {
+                HtmlBody(
+                    blocks = bodyBlocks,
+                    style = bodyStyle,
+                    color = scheme.onSurface
+                )
+            }
+
+            paragraphs.isNotEmpty() -> SelectionContainer {
+                Column {
+                    paragraphs.forEach { paragraph ->
+                        Text(
+                            text = paragraph,
+                            style = bodyStyle,
+                            color = scheme.onSurface,
+                            modifier = Modifier.padding(bottom = gap)
+                        )
+                    }
+                }
+            }
+
+            else -> Text(
+                text = "这篇文章没有正文内容，可能还在待采集状态。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.height(28.dp))
+        Text(
+            text = "— 全文完 —",
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.outline,
+            modifier = Modifier.fillMaxWidth(),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        )
+        // 给悬浮操作条留出空间，避免读完时被遮住
+        Spacer(Modifier.height(92.dp))
+    }
+}
+
+@Composable
+private fun DetailActionBar(
+    hasUrl: Boolean,
+    onOriginal: () -> Unit,
+    onCopy: () -> Unit,
+    onDelete: () -> Unit
+) {
+    // 系统字号放到很大时，三个按钮挤在一行放不下「复制链接」，退化成短标签
+    val bigFont = LocalDensity.current.fontScale > 1.5f
+    val copyLabel = if (bigFont) "复制" else "复制链接"
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .navigationBarsPadding()
+            .shadow(14.dp, RoundedCornerShape(24.dp), clip = false),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(24.dp),
+        tonalElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onOriginal,
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (hasUrl) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = if (hasUrl) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.outline
+                )
+            ) {
+                Icon(ShiyeIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(5.dp))
+                Text("原文", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+
+            Button(
+                onClick = onCopy,
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            ) {
+                Icon(ShiyeIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(5.dp))
+                Text(copyLabel, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+
+            Button(
+                onClick = onDelete,
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(5.dp))
+                Text("删除", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailSkeleton() {
+    val brush = com.shiye.reader.ui.common.rememberShimmerBrush()
+    Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+        ShimmerBox(Modifier.fillMaxWidth(0.5f).height(16.dp), brush)
+        Spacer(Modifier.height(20.dp))
+        repeat(8) { i ->
+            ShimmerBox(
+                Modifier
+                    .fillMaxWidth(if (i % 4 == 3) 0.62f else 1f)
+                    .height(15.dp),
+                brush
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}

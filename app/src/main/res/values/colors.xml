@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="paper">#FFFBF5F1</color>
+    <color name="paper_night">#FF141312</color>
+    <!-- 与 ic_launcher-source.png 卡片底色一致，前景层抠图后能无缝接上 -->
+    <color name="ic_launcher_background">#EBE7DF</color>
+</resources>

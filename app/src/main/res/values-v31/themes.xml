@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Android 12+ 的启动画面：图标只给前景（纸张），底色和图标背景同色，
+      这样启动时看到的是一整块米白 + 居中的纸，不会出现「图标被塞进一个圆」的割裂感。
+    -->
+    <style name="Theme.Shiye" parent="Theme.Shiye.Base">
+        <item name="android:windowSplashScreenBackground">@color/ic_launcher_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="android:windowSplashScreenAnimationDuration">200</item>
+    </style>
+</resources>

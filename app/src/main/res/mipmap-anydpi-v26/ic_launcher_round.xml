@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  前景/主题层来自 ic_launcher-source.png，由 tools/make_icon.py 抠图并重新居中到 108 视口，
+  背景用与源图一致的卡片底色，抠图后的边缘能无缝接上。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>

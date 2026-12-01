@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      拆出 Base 是为了让 values-v31 能只覆盖「启动画面」那几个属性，
+      而不必把整套属性复制一遍。
+    -->
+    <style name="Theme.Shiye.Base" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/paper</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+
+    <!-- Android 11 及以下没有 SplashScreen API，用的就是这个主题 -->
+    <style name="Theme.Shiye" parent="Theme.Shiye.Base" />
+</resources>
