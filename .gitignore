@@ -14,6 +14,11 @@ captures/
 
 # 本机环境配置（含 Android SDK 绝对路径）
 local.properties
+
+# 发布签名：密钥库与口令都不入库。
+# 换掉签名等于换了应用身份，老用户只能卸载重装，务必另行离线备份 keystore/
+keystore/
+keystore.properties
 .idea/
 *.iml
 .DS_Store
