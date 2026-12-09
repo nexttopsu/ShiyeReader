@@ -121,6 +121,32 @@ object Html {
 
     fun parse(raw: String, linkColor: Color, baseUrl: String? = null): List<HtmlBlock> =
         Parser(stripNoise(raw), linkColor, baseUrl).run()
+
+    /** `<br>` 和块级标签的收尾都当换行 */
+    private val BR_TAG = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+
+    private val BLOCK_END_TAG = Regex(
+        "</(?:p|div|section|article|header|h[1-6]|li|ul|ol|dl|dd|dt|tr|blockquote|pre|figure|figcaption)\\s*>",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** 剩下的所有标签（`<a>` / `<span>` / `<img>` …）直接丢掉 */
+    private val ANY_TAG = Regex("</?[a-zA-Z][^>]*>")
+
+    /**
+     * 按「逐句分段」的要求把 HTML 压成纯净文本：标签全不要，`<br>` 与块级标签的收尾
+     * 换成换行符，实体解码。行内标签不插空格 —— `他<b>说</b>道` 得还原成 `他说道`。
+     *
+     * 噪声节点（script/style/nav/footer…）先剥掉，否则整页 rawHtml 会把导航文字读进来。
+     */
+    fun toPlainText(raw: String): String {
+        var s = bodyOf(raw)
+        s = BR_TAG.replace(s, "\n")
+        s = BLOCK_END_TAG.replace(s, "\n")
+        s = ANY_TAG.replace(s, "")
+        s = decodeEntities(s)
+        return s.replace('\r', '\n').replace(Regex("[ \\t\\u00A0]+"), " ")
+    }
 }
 
 // ------------------------------------------------------------------ 解析实现

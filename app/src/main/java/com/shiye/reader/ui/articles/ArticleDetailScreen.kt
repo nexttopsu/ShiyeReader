@@ -9,8 +9,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,10 +26,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Check
@@ -45,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -66,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -80,8 +83,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shiye.reader.data.ArticleDetail
 import com.shiye.reader.data.FontScale
+import com.shiye.reader.data.ParseMode
 import com.shiye.reader.data.Prefs
 import com.shiye.reader.data.TimeText
+import com.shiye.reader.data.splitSentenceParagraphs
 import com.shiye.reader.ui.common.ErrorState
 import com.shiye.reader.ui.common.ShimmerBox
 import com.shiye.reader.ui.common.StatusLabel
@@ -94,6 +99,13 @@ import com.shiye.reader.ui.common.ShiyeIcons
 import com.shiye.reader.ui.html.Html
 import com.shiye.reader.ui.html.HtmlBlock
 import com.shiye.reader.ui.html.HtmlBody
+
+/**
+ * LazyColumn 里「一项」的近似高度（像素）。只用来把「第几项 + 项内偏移」换算成可比较、
+ * 单调递增的滚动位置，用来判断用户在往下读还是往回滑 —— 不需要真实高度，
+ * 只要保证跨一项的步子远大于触发阈值（28dp / 40dp）即可。
+ */
+private const val ITEM_STEP = 1200f
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -111,36 +123,34 @@ fun ArticleDetailScreen(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     var confirmDelete by remember { mutableStateOf(false) }
     var fontMenu by remember { mutableStateOf(false) }
-    val contentScroll = rememberScrollState()
+    var showParseDialog by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     // 悬浮操作条：向下阅读时收起，明确往回滑才浮现。
     // 这里是按 dp 累计而不是按单帧像素判断 —— 原先阈值只有 4px（约 1.3dp），
     // 手指在屏幕上轻微一抖、或者惯性滚动末尾被点停产生的回弹，都会把条子弹出来；
     // 长文里滚动距离长、这类小位移更多，误触因此更明显。
+    //
+    // 正文换成 LazyColumn 后没有 ScrollState 的 value/maxValue 了，这里用
+    // 「首条可见项下标 × 近似项高 + 项内偏移」拼一个单调递增的虚拟位置来算位移：
+    // 跨项跳变的步子（ITEM_STEP）远大于触发阈值，方向不会判错。
     var actionsVisible by remember { mutableStateOf(true) }
     val density = LocalDensity.current
     val revealAt = with(density) { 40.dp.toPx() }
     val hideAt = with(density) { 28.dp.toPx() }
-    LaunchedEffect(contentScroll, revealAt, hideAt) {
-        var last = contentScroll.value
-        var lastMax = contentScroll.maxValue
+    LaunchedEffect(listState, revealAt, hideAt) {
+        var last = listState.firstVisibleItemIndex * ITEM_STEP +
+            listState.firstVisibleItemScrollOffset
         var backward = 0f
         var forward = 0f
-        snapshotFlow { contentScroll.value to contentScroll.maxValue }.collect { (value, max) ->
-            // 内容高度变了（切字号、正文图片加载完成）会让 value 被重新夹取，
-            // 那不是用户在往回滑，重置基准，别把它算进回滑距离里。
-            if (max != lastMax) {
-                lastMax = max
-                last = value
-                backward = 0f
-                forward = 0f
-                return@collect
-            }
-            val delta = (value - last).toFloat()
-            last = value
+        snapshotFlow {
+            listState.firstVisibleItemIndex * ITEM_STEP + listState.firstVisibleItemScrollOffset
+        }.collect { pos ->
+            val delta = (pos - last).toFloat()
+            last = pos
             when {
                 // 首尾常驻：滚到顶或读到底不用回滑就能操作
-                value <= 2 || (max > 0 && value >= max - 2) -> {
+                !listState.canScrollBackward || !listState.canScrollForward -> {
                     backward = 0f
                     forward = 0f
                     actionsVisible = true
@@ -229,6 +239,9 @@ fun ArticleDetailScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showParseDialog = true }) {
+                        Icon(ShiyeIcons.Paragraph, contentDescription = "解析方式")
+                    }
                     Box {
                         IconButton(onClick = { fontMenu = true }) {
                             Icon(ShiyeIcons.FormatSize, contentDescription = "字号")
@@ -284,7 +297,8 @@ fun ArticleDetailScreen(
                     DetailContent(
                         detail = state.detail!!,
                         fontScale = settings.fontScale,
-                        scrollState = contentScroll
+                        parseMode = settings.parseMode,
+                        listState = listState
                     )
                 }
             }
@@ -342,6 +356,73 @@ fun ArticleDetailScreen(
             }
         )
     }
+
+    if (showParseDialog) {
+        ParseModeDialog(
+            current = settings.parseMode,
+            onPick = { mode ->
+                viewModel.setParseMode(mode)
+                showParseDialog = false
+            },
+            onDismiss = { showParseDialog = false }
+        )
+    }
+}
+
+/**
+ * 解析方式选择：两套策略讲清代价，选中即生效（正文按新偏好重新解析一遍）。
+ * 这里不写「确定/取消」—— 选错了直接再点另一项就行，不需要二次确认。
+ */
+@Composable
+private fun ParseModeDialog(
+    current: ParseMode,
+    onPick: (ParseMode) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("解析方式") },
+        text = {
+            Column {
+                Text(
+                    "只影响正文怎么分段，不会改动数据库里的内容。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                ParseMode.entries.forEach { mode ->
+                    val selected = mode == current
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onPick(mode) }
+                            .padding(top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        RadioButton(selected = selected, onClick = { onPick(mode) })
+                        Column(Modifier.padding(start = 4.dp, top = 10.dp)) {
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) scheme.primary else scheme.onSurface
+                            )
+                            Text(
+                                text = mode.summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
 }
 
 /** 详情页正文的解析结果：有 HTML 块就渲染块，否则退回按空行分段的纯文本 */
@@ -352,16 +433,127 @@ private data class BodyContent(val blocks: List<HtmlBlock>, val paragraphs: List
 private fun DetailContent(
     detail: ArticleDetail,
     fontScale: FontScale,
-    scrollState: ScrollState
-) {    val scheme = MaterialTheme.colorScheme
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp)
+    parseMode: ParseMode,
+    listState: LazyListState
+) {
+    val scheme = MaterialTheme.colorScheme
+    // 正文：优先渲染 HTML。content 是采集器整理过的正文，若它本身是 HTML 就用它；
+    // 只有 content 是纯文本时才退回 rawHtml（rawHtml 抓的可能是整页，噪声更多）。
+    val htmlSource = remember(detail.id, detail.rawHtml, detail.content) {
+        detail.content?.takeIf { Html.looksLikeHtml(it) }
+            ?: detail.rawHtml?.takeIf { Html.looksLikeHtml(it) }
+    }
+    // 解析放后台：rawHtml 可能是整页 HTML（几百 KB），写在 remember 里等于在组合期
+    // 同步跑，长页面首帧必然掉帧。解析中为 null，先留白，避免闪一下纯文本兜底。
+    val body by produceState<BodyContent?>(
+        initialValue = null,
+        htmlSource,
+        detail.title,
+        detail.url,
+        scheme.primary,
+        parseMode
     ) {
-        // 顶部信息条
+        value = withContext(Dispatchers.Default) {
+            val source = htmlSource
+            if (parseMode == ParseMode.SENTENCE) {
+                // 逐句分段：先把 HTML 压成纯净文本（标签全去），再「换行即分段 +
+                // 句末标点断句」。规则是硬的，不看行尾标点比例 —— 所以任何形态的
+                // 正文都不会再粘成一整块。代价是丢掉图片和样式，这是这一档的取舍。
+                val plain = if (source != null) Html.toPlainText(source) else detail.content.orEmpty()
+                val sentences = splitSentenceParagraphs(plain)
+                // 纯文本开头常把标题重复一遍，和智能分段那边一样去掉
+                val trimmed = if (sentences.firstOrNull()?.trim() == detail.title.trim()) {
+                    sentences.drop(1)
+                } else {
+                    sentences
+                }
+                BodyContent(emptyList(), trimmed)
+            } else if (source == null) {
+                BodyContent(emptyList(), detail.paragraphs)
+            } else {
+                val blocks = Html.parse(Html.bodyOf(source), scheme.primary, detail.url)
+                // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
+                val first = blocks.firstOrNull()
+                val trimmed = if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
+                    blocks.drop(1)
+                } else {
+                    blocks
+                }
+                BodyContent(trimmed, detail.paragraphs)
+            }
+        }
+    }
+    // 纯文本兜底分支的段间距要和 HtmlBody 保持一致，都按字号取 1em
+    val bodyStyle = readingStyle(fontScale.detailSp)
+    val gap = readingGap(bodyStyle)
+
+    // 正文逐段交给 LazyColumn：上万字、上千段的文章如果一次性组合进 Column，进来时要把
+    // 每个 Text 都量一遍，长文首帧会卡住一两秒（54k 字的长篇实测 p99 ≈ 2.3s）。
+    // 只有可视范围附近的段落会被组合，滚动时再增量补。
+    SelectionContainer {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(horizontal = 20.dp)
+        ) {
+            item(key = "meta") { DetailMeta(detail) }
+            item(key = "rule") {
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.5f))
+                Spacer(Modifier.height(18.dp))
+            }
+
+            val parsed = body
+            if (parsed != null) {
+                if (parsed.blocks.isNotEmpty()) {
+                    items(parsed.blocks.size, key = { "block$it" }) { index ->
+                        // HtmlBody 传单个块：一列一块，等于按块渲染，不用为此再拆一层
+                        HtmlBody(listOf(parsed.blocks[index]), bodyStyle, scheme.onSurface)
+                    }
+                } else if (parsed.paragraphs.isNotEmpty()) {
+                    items(parsed.paragraphs.size, key = { "para$it" }) { index ->
+                        Text(
+                            text = parsed.paragraphs[index],
+                            style = bodyStyle,
+                            color = scheme.onSurface,
+                            modifier = Modifier.padding(bottom = gap)
+                        )
+                    }
+                } else {
+                    item(key = "empty") {
+                        Text(
+                            text = "这篇文章没有正文内容，可能还在待采集状态。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
+                }
+                // 正文还没解析完（body == null）时不显示页脚，免得「全文完」先闪一下再被顶开
+                item(key = "footer") {
+                    Spacer(Modifier.height(28.dp))
+                    Text(
+                        text = "— 全文完 —",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.outline,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                }
+            }
+            // 给悬浮操作条留出空间，避免读完时被遮住
+            item(key = "tail") { Spacer(Modifier.height(92.dp)) }
+        }
+    }
+}
+
+/** 详情页顶部信息条：来源 · 栏目 · 作者 · 时间 · 采集状态，外加 extra 里的键值 chips */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailMeta(detail: ArticleDetail) {
+    val scheme = MaterialTheme.colorScheme
+    Column(modifier = Modifier.fillMaxWidth()) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -411,93 +603,6 @@ private fun DetailContent(
                 }
             }
         }
-
-        Spacer(Modifier.height(14.dp))
-        HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.5f))
-        Spacer(Modifier.height(18.dp))
-
-        // 正文：优先渲染 HTML。content 是采集器整理过的正文，若它本身是 HTML 就用它；
-        // 只有 content 是纯文本时才退回 rawHtml（rawHtml 抓的可能是整页，噪声更多）。
-        val htmlSource = remember(detail.id, detail.rawHtml, detail.content) {
-            detail.content?.takeIf { Html.looksLikeHtml(it) }
-                ?: detail.rawHtml?.takeIf { Html.looksLikeHtml(it) }
-        }
-        // 解析放后台：rawHtml 可能是整页 HTML（几百 KB），写在 remember 里等于在组合期
-        // 同步跑，长页面首帧必然掉帧。解析中为 null，先留白，避免闪一下纯文本兜底。
-        val body by produceState<BodyContent?>(
-            initialValue = null,
-            htmlSource,
-            detail.title,
-            detail.url,
-            scheme.primary
-        ) {
-            value = withContext(Dispatchers.Default) {
-                val source = htmlSource
-                if (source == null) {
-                    BodyContent(emptyList(), detail.paragraphs)
-                } else {
-                    val blocks = Html.parse(Html.bodyOf(source), scheme.primary, detail.url)
-                    // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
-                    val first = blocks.firstOrNull()
-                    val trimmed = if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
-                        blocks.drop(1)
-                    } else {
-                        blocks
-                    }
-                    BodyContent(trimmed, detail.paragraphs)
-                }
-            }
-        }
-        // 纯文本兜底分支的段间距要和 HtmlBody 保持一致，都按字号取 1em
-        val bodyStyle = readingStyle(fontScale.detailSp)
-        val gap = readingGap(bodyStyle)
-
-        when (val parsed = body) {
-            null -> Unit
-
-            else -> when {
-                parsed.blocks.isNotEmpty() -> SelectionContainer {
-                    HtmlBody(
-                        blocks = parsed.blocks,
-                        style = bodyStyle,
-                        color = scheme.onSurface
-                    )
-                }
-
-                parsed.paragraphs.isNotEmpty() -> SelectionContainer {
-                    Column {
-                        parsed.paragraphs.forEach { paragraph ->
-                            Text(
-                                text = paragraph,
-                                style = bodyStyle,
-                                color = scheme.onSurface,
-                                modifier = Modifier.padding(bottom = gap)
-                            )
-                        }
-                    }
-                }
-
-                else -> Text(
-                    text = "这篇文章没有正文内容，可能还在待采集状态。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = scheme.onSurfaceVariant
-                )
-            }
-        }
-
-        // 正文还没解析完（body == null）时不显示页脚，免得「全文完」先闪一下再被顶开
-        if (body != null) {
-            Spacer(Modifier.height(28.dp))
-            Text(
-                text = "— 全文完 —",
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.outline,
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-            )
-        }
-        // 给悬浮操作条留出空间，避免读完时被遮住
-        Spacer(Modifier.height(92.dp))
     }
 }
 

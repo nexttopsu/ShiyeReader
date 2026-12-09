@@ -55,6 +55,101 @@ private fun splitParagraphs(source: String?): List<String> {
     return if (isParagraphLike(lines)) lines else listOf(single)
 }
 
+// ---------------------------------------------------------------- 逐句分段（解析方式二）
+
+/** 句末标点：碰到就要断句。冒号不算 —— 「他说：」后面接引语，断在这里很怪 */
+private const val SENTENCE_STOP = "。！？…；.!?;"
+
+/** 紧跟在句末标点后的收尾符号，要粘在前一句上（"他说。”"里的引号属于上一句） */
+private const val SENTENCE_CLOSER = "”’\"）」』】〕］]》"
+
+/**
+ * 「逐句分段」解析方式：把纯净文本切成一段一句。
+ *
+ * 规则是硬的，不带任何启发式判断 —— 换成这个模式的用户要的就是「结果可预期」：
+ * 1. 换行符一律当分段（采集时一行一段的正文，不会因为「有多少行以句号结尾」的
+ *    比例不够而被合成一整块）；
+ * 2. 每一行再按句末标点切开，所以没有换行的一坨长文也会一句一段。
+ *
+ * 代价是「按宽度硬折行」的正文会被切断在同一句话中间 —— 这是该模式的已知取舍，
+ * 它对应用户明确要的「换行符换行」语义。
+ */
+internal fun splitSentenceParagraphs(plain: String?): List<String> {
+    val text = plain.orEmpty().replace("\r\n", "\n").replace('\r', '\n')
+    if (text.isBlank()) return emptyList()
+    val out = mutableListOf<String>()
+    for (line in text.split('\n')) {
+        // 段首要缩进的全角空格在「一句一段」里没有意义，统一收掉
+        val clean = line.replace(INNER_BLANKS, " ").trim()
+        if (clean.isEmpty()) continue
+        splitLineSentences(clean, out)
+    }
+    return out
+}
+
+/** 行内连续空白（含 NBSP / 全角空格）压成一个半角空格 */
+private val INNER_BLANKS = Regex("[ \\t\\u00A0\\u3000]+")
+
+private fun isStop(c: Char): Boolean = c in SENTENCE_STOP
+
+private fun isCloser(c: Char): Boolean = c in SENTENCE_CLOSER
+
+private fun splitLineSentences(line: String, out: MutableList<String>) {
+    var start = 0
+    var i = 0
+    while (i < line.length) {
+        if (!isStop(line[i]) || (line[i] == '.' && !isDotStop(line, i))) {
+            i++
+            continue
+        }
+        var end = i
+        // 连排的标点算一次断句：`……` `！！！` `？！` `。”` `！”` 都只切一刀。
+        // 标点和收尾引号可能交替出现（`。”！`），所以交替吞到不能再吞为止，
+        // 否则会多切出一个只剩标点的空段。
+        while (true) {
+            var moved = false
+            while (end + 1 < line.length && isStop(line[end + 1]) &&
+                (line[end + 1] != '.' || isDotStop(line, end + 1))
+            ) {
+                end++
+                moved = true
+            }
+            while (end + 1 < line.length && isCloser(line[end + 1])) {
+                end++
+                moved = true
+            }
+            if (!moved) break
+        }
+        emit(out, line.substring(start, end + 1).trim())
+        start = end + 1
+        i = end + 1
+    }
+    if (start < line.length) emit(out, line.substring(start).trim())
+}
+
+/**
+ * 落一段。只有标点、没有文字的碎片（比如单独一个「！」「……”」）并回上一段 ——
+ * 连排标点即便被切开，也不该在正文里留下一个只有标点的段落。
+ */
+private fun emit(out: MutableList<String>, piece: String) {
+    if (piece.isEmpty()) return
+    if (out.isNotEmpty() && piece.none { it.isLetterOrDigit() }) {
+        out[out.lastIndex] = out.last() + piece
+        return
+    }
+    out += piece
+}
+
+/**
+ * 半角句点在中文正文里当断句符，但要避开小数、版本号、英文缩写：
+ * 前一个字符是数字（`3.14`）、或后一个字符紧贴字母数字（`v1.2.3`、`Mr.Wang`）都不算句末。
+ */
+private fun isDotStop(line: String, i: Int): Boolean {
+    if (i > 0 && line[i - 1].isDigit()) return false
+    if (i + 1 >= line.length) return true
+    return !line[i + 1].isLetterOrDigit()
+}
+
 /** 站点下拉项 / 筛选项 */
 data class SiteRef(val id: Long, val name: String)
 

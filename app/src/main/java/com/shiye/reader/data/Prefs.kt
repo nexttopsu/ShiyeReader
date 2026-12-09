@@ -25,9 +25,27 @@ enum class ThemeMode(val label: String) {
     DARK("深色")
 }
 
+/**
+ * 正文解析方式。
+ *
+ * 真实采集数据的分段信息经常是残缺的：同一段正文，有的站用 `<p>`，有的用 `<br>`，
+ * 有的干脆整篇没有换行。所以这里不追求「一种规则通吃」，而是给两套策略：
+ *
+ * - [STRUCTURED]：按 HTML 结构 / 空行分段，保留标题层级、列表、图片、加粗。默认值，
+ *   观感最好，但遇到「按宽度硬折行」的正文时只能保守地不切（否则会把句子劈开）。
+ * - [SENTENCE]：先剥掉所有标签得到纯净文本，换行符一律当分段，再把每行按句末标点
+ *   逐句切开。规则确定、不看运气 —— 任何文章都不会再粘成一坨，代价是丢掉图片和样式，
+ *   且段落很短（一句一段）。
+ */
+enum class ParseMode(val label: String, val summary: String) {
+    STRUCTURED("智能分段（默认）", "按 HTML 结构分段，保留标题、图片、加粗"),
+    SENTENCE("逐句分段", "去掉标签取纯文本，换行即分段，再按句号、省略号等逐句切开")
+}
+
 data class AppSettings(
     val fontScale: FontScale = FontScale.MEDIUM,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val parseMode: ParseMode = ParseMode.STRUCTURED
 )
 
 /** 轻量偏好存储：字号、主题、搜索历史、上次停留的 tab */
@@ -36,6 +54,7 @@ object Prefs {
     private const val FILE = "shiye_prefs"
     private const val KEY_FONT = "font_scale"
     private const val KEY_THEME = "theme_mode"
+    private const val KEY_PARSE = "parse_mode"
     private const val KEY_HISTORY = "search_history"
     private const val KEY_TAB = "last_tab"
     private const val KEY_TAB_ROUTE = "last_tab_route"
@@ -59,7 +78,10 @@ object Prefs {
             fontScale = runCatching { FontScale.valueOf(sp.getString(KEY_FONT, FontScale.MEDIUM.name)!!) }
                 .getOrDefault(FontScale.MEDIUM),
             themeMode = runCatching { ThemeMode.valueOf(sp.getString(KEY_THEME, ThemeMode.SYSTEM.name)!!) }
-                .getOrDefault(ThemeMode.SYSTEM)
+                .getOrDefault(ThemeMode.SYSTEM),
+            parseMode = runCatching {
+                ParseMode.valueOf(sp.getString(KEY_PARSE, ParseMode.STRUCTURED.name)!!)
+            }.getOrDefault(ParseMode.STRUCTURED)
         )
         _history.value = readHistory()
     }
@@ -72,6 +94,11 @@ object Prefs {
     fun setThemeMode(mode: ThemeMode) {
         sp.edit().putString(KEY_THEME, mode.name).apply()
         _settings.value = _settings.value.copy(themeMode = mode)
+    }
+
+    fun setParseMode(mode: ParseMode) {
+        sp.edit().putString(KEY_PARSE, mode.name).apply()
+        _settings.value = _settings.value.copy(parseMode = mode)
     }
 
     fun addHistory(query: String) {

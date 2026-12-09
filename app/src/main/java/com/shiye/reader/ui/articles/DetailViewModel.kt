@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.shiye.reader.data.ArticleDetail
 import com.shiye.reader.data.FontScale
 import com.shiye.reader.data.LibraryRepository
+import com.shiye.reader.data.ParseMode
 import com.shiye.reader.data.Prefs
 import com.shiye.reader.data.UndoStore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -103,6 +104,11 @@ class DetailViewModel(
     fun setFontScale(scale: FontScale) {
         Prefs.setFontScale(scale)
         _state.update { it.copy(message = null) }
+    }
+
+    /** 切换解析方式：只改偏好，正文由页面按新偏好重新解析一遍 */
+    fun setParseMode(mode: ParseMode) {
+        Prefs.setParseMode(mode)
     }
 
     /**

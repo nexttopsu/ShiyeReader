@@ -71,6 +71,15 @@ object ShiyeIcons {
         }
     }
 
+    /** 解析方式：三条长短不一的横线，读作「正文分段」 */
+    val Paragraph: ImageVector by lazy {
+        icon("Paragraph") {
+            line("M4,6.4 h16", 1.8f)
+            line("M4,11.6 h16", 1.8f)
+            line("M4,16.8 h9", 1.8f)
+        }
+    }
+
     val ContentCopy: ImageVector by lazy {
         icon("ContentCopy") {
             line("M9.5,9 h9 a1.8,1.8 0 0 1 1.8,1.8 v9 a1.8,1.8 0 0 1 -1.8,1.8 h-9 a1.8,1.8 0 0 1 -1.8,-1.8 v-9 a1.8,1.8 0 0 1 1.8,-1.8 z", 1.7f)
