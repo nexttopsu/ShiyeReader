@@ -5,6 +5,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -128,39 +130,52 @@ fun DatabaseScreen(
                 ImportingCard(name = state.importingName)
             }
 
-            when {
-                !state.initialized -> DbListSkeleton()
-
-                state.entries.isEmpty() && !state.importing && state.download == null -> EmptyState(
-                    icon = ShiyeIcons.Storage,
-                    title = "还没有导入数据库",
-                    message = "从文件管理器选一个 .db，或者扫电脑上生成的二维码直接下载。也可以直接在文件管理器里用「拾页」打开。",
-                    actionLabel = "添加数据库",
-                    onAction = { addSheet = true }
+            // registry.json 丢失/写坏时，库文件还在但没登记；这里给一条自救路径
+            if (state.orphanCount > 0) {
+                OrphanCard(
+                    count = state.orphanCount,
+                    recovering = state.recovering,
+                    onRecover = viewModel::recoverOrphans
                 )
+            }
 
-                else -> LazyColumn(
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                        start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(state.entries, key = { it.id }) { entry ->
-                        DbCard(
-                            entry = entry,
-                            current = viewModel.isCurrent(entry),
-                            switching = state.switching,
-                            onSwitch = { viewModel.switchTo(entry.id) },
-                            onDelete = { deleteTarget = entry }
-                        )
-                    }
-                    item {
-                        Column(modifier = Modifier.padding(top = 8.dp, start = 4.dp, end = 4.dp)) {
-                            Text(
-                                text = "提示：在系统文件管理器中点开 .db 文件并选择「拾页」，也能直接导入。",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.outline
+            // 内容区占满剩余高度：上面的「未登记库」卡片出现时，空态不会被挤到截断
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when {
+                    !state.initialized -> DbListSkeleton()
+
+                    state.entries.isEmpty() && !state.importing && state.download == null -> EmptyState(
+                        icon = ShiyeIcons.Storage,
+                        title = "还没有导入数据库",
+                        message = "从文件管理器选一个 .db，或者扫电脑上生成的二维码直接下载。也可以直接在文件管理器里用「拾页」打开。",
+                        actionLabel = "添加数据库",
+                        onAction = { addSheet = true },
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    )
+
+                    else -> LazyColumn(
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(state.entries, key = { it.id }) { entry ->
+                            DbCard(
+                                entry = entry,
+                                current = viewModel.isCurrent(entry),
+                                switching = state.switching,
+                                onSwitch = { viewModel.switchTo(entry.id) },
+                                onDelete = { deleteTarget = entry }
                             )
+                        }
+                        item {
+                            Column(modifier = Modifier.padding(top = 8.dp, start = 4.dp, end = 4.dp)) {
+                                Text(
+                                    text = "提示：在系统文件管理器中点开 .db 文件并选择「拾页」，也能直接导入。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
                         }
                     }
                 }
@@ -418,9 +433,48 @@ private fun DbListSkeleton() {
     }
 }
 
+/** 未登记的库文件：多半是 registry 写入被中断留下的，恢复即可继续用 */
 @Composable
-private fun ImportingCard(name: String?) {
+private fun OrphanCard(count: Int, recovering: Boolean, onRecover: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = scheme.secondaryContainer
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    ShiyeIcons.Storage,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    tint = scheme.onSecondaryContainer
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "发现 $count 个未登记的库文件",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = scheme.onSecondaryContainer
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "文件还在设备上，只是没记到数据库列表里（可能是上次写入被打断）。恢复后可以照常切换阅读。",
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSecondaryContainer.copy(alpha = 0.8f)
+            )
+            Spacer(Modifier.height(10.dp))
+            TextButton(onClick = onRecover, enabled = !recovering) {
+                Text(if (recovering) "正在恢复…" else "恢复", color = scheme.onSecondaryContainer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportingCard(name: String?) {    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp),

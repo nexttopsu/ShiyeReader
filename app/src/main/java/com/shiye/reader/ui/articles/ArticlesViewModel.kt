@@ -388,7 +388,7 @@ class ArticlesViewModel(
     fun undoLastDelete(pending: PendingUndo) {
         UndoStore.clear()
         viewModelScope.launch {
-            LibraryRepository.undo(pending.rows).fold(
+            LibraryRepository.undo(pending).fold(
                 onSuccess = {
                     reloadKeepSize(_state.value.items.size + pending.rows.size)
                 },

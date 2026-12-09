@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 /** registry.json 里的一条记录 */
@@ -96,6 +97,13 @@ object AppDatabase {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    /**
+     * 磁盘上存在、但没有登记在 registry.json 里的库文件（多半是 registry 写入中断留下的）。
+     * 数据库页据此提示「发现 N 个未登记的库」，让用户能一键恢复。
+     */
+    private val _orphans = MutableStateFlow<List<String>>(emptyList())
+    val orphans: StateFlow<List<String>> = _orphans.asStateFlow()
+
     @Volatile
     private var initialized = false
 
@@ -113,14 +121,18 @@ object AppDatabase {
         _lastError.value = null
     }
 
-    /** 启动时调用：读 registry，打开上次使用的库 */
+    /** 启动时调用：清掉残留临时文件，读 registry，打开上次使用的库 */
     suspend fun initialize() = ioMutex.withLock {
         withContext(Dispatchers.IO) {
             if (initialized) return@withContext
             initialized = true
+            // 导入中途被系统杀掉会留下 tmp_*.db；下载中断会留下 cacheDir/remote-import，
+            // 两处都只增不减，启动时扫一遍删掉。
+            cleanupStaleFiles()
             val registry = readRegistry()
             _entries.value = registry.entries
             _currentId.value = registry.currentId
+            refreshOrphans()
             val entry = registry.entries.firstOrNull { it.id == registry.currentId }
                 ?: registry.entries.firstOrNull()
             if (entry == null) {
@@ -132,27 +144,50 @@ object AppDatabase {
         }
     }
 
-    /** 切换当前库：先关旧连接，再开新连接，然后广播 */
+    /** 切换当前库：先关旧连接，再开新连接，然后广播；新库打不开就退回原来的库 */
     suspend fun switchTo(id: String): Result<Unit> = ioMutex.withLock {
         withContext(Dispatchers.IO) {
             val entry = _entries.value.firstOrNull { it.id == id }
                 ?: return@withContext Result.failure(IllegalStateException("该数据库已不存在"))
+            if (_handle.value?.entry?.id == id) return@withContext Result.success(Unit)
             _busy.value = true
+            val previous = _handle.value
             try {
                 // 切换后所有页面回到干净状态：先关闭现有句柄并清空
                 _handle.value?.closeQuietly()
                 _handle.value = null
-                val ok = openEntryLocked(entry)
-                if (ok.isSuccess) {
+                val result = openEntryLocked(entry)
+                if (result.isSuccess) {
                     _currentId.value = entry.id
                     writeRegistry()
                     bump()
-                    _lastError.value = null
+                } else {
+                    // 新库打不开时不能停在「没有数据库」：把刚才那个库重新打开，
+                    // 只把错误文案留给 Snackbar。
+                    val reason = _lastError.value
+                    val fallback = previous?.entry
+                    if (fallback != null && openEntryLocked(fallback).isSuccess) {
+                        _lastError.value = reason ?: "切换失败，仍停留在原来的库"
+                        bump()
+                    } else {
+                        _currentId.value = null
+                    }
                 }
-                ok
+                result
             } finally {
                 _busy.value = false
             }
+        }
+    }
+
+    private fun cleanupStaleFiles() {
+        runCatching {
+            // 导入时的临时文件叫 tmp_<毫秒>.db，SQLite 还会在旁边留下 -journal / -wal / -shm，
+            // 一起清掉，别只按 .db 后缀匹配
+            dir.listFiles { f -> f.name.startsWith("tmp_") }?.forEach { it.delete() }
+        }
+        runCatching {
+            File(appContext.cacheDir, "remote-import").listFiles()?.forEach { it.delete() }
         }
     }
 
@@ -221,6 +256,63 @@ object AppDatabase {
 
     fun findEntry(id: String): DbEntry? = _entries.value.firstOrNull { it.id == id }
 
+    // ------------------------------------------------------------ 孤儿文件恢复
+
+    /** 磁盘上有、registry 里没有的 .db（排除正在复制的 tmp_ 文件） */
+    private fun orphanFiles(): List<File> {
+        val known = _entries.value.map { it.fileName }.toSet()
+        return runCatching {
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".db") && !f.name.startsWith("tmp_") }
+                ?.filter { it.name !in known }
+                ?.sortedBy { it.name }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun refreshOrphans() {
+        _orphans.value = orphanFiles().map { it.name }
+    }
+
+    /**
+     * 把未登记的文件重新收编进 registry。
+     * registry.json 损坏或被手工清掉时，用户的库文件其实都还在，不该只能靠卸载重装。
+     */
+    suspend fun recoverOrphans(): Result<Int> = ioMutex.withLock {
+        withContext(Dispatchers.IO) {
+            var recovered = 0
+            orphanFiles().forEach { file ->
+                val entry = recoverEntry(file) ?: return@forEach
+                _entries.value = _entries.value + entry
+                recovered++
+            }
+            if (recovered > 0) {
+                // 之前一个库都没有（registry 丢了）时，把恢复出来的第一个直接打开，
+                // 免得列表里显示「使用中」而文章页还是空的
+                if (_handle.value == null) {
+                    _entries.value.firstOrNull()?.let { openEntryLocked(it) }
+                }
+                writeRegistry()
+            } else {
+                refreshOrphans()
+            }
+            Result.success(recovered)
+        }
+    }
+
+    /** 能通过导入时的同一套校验（文件头 / quick_check / article 表与列）才收编 */
+    private fun recoverEntry(file: File): DbEntry? {
+        val info = ImportService.inspect(file) ?: return null
+        return DbEntry(
+            id = newId(),
+            displayName = "恢复的库 · " + TimeText.absolute(TimeText.nowIso()).drop(5),
+            fileName = file.name,
+            sizeBytes = file.length(),
+            articleCount = info.articleCount,
+            importedAt = TimeText.nowIso(),
+            userVersion = info.userVersion
+        )
+    }
+
     private fun readRegistry(): Registry {
         val file = registryFile
         if (!file.exists()) return Registry(null, emptyList())
@@ -244,10 +336,23 @@ object AppDatabase {
         }
         runCatching {
             val tmp = File(dir, "registry.json.tmp")
-            tmp.writeText(root.toString(2))
-            if (registryFile.exists()) registryFile.delete()
-            tmp.renameTo(registryFile)
+            FileOutputStream(tmp).use { out ->
+                out.write(root.toString(2).toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            // 同目录 rename 在 Linux 上是原子的，可以直接覆盖。
+            // 原来是「先删旧文件再改名」，中间崩一次 registry.json 就没了 ——
+            // 所有已导入的库会从列表里消失（文件还在，成了孤儿）。
+            if (!tmp.renameTo(registryFile)) {
+                // 少数文件系统不支持重命名覆盖，退回「删 + 改名」，并尽力保证不留空窗
+                if (registryFile.exists() && !registryFile.delete()) {
+                    throw java.io.IOException("无法替换 registry.json")
+                }
+                if (!tmp.renameTo(registryFile)) throw java.io.IOException("registry.json 写入失败")
+            }
         }.onFailure { Log.e(TAG, "写入 registry 失败", it) }
+        refreshOrphans()
     }
 
     fun newId(): String = UUID.randomUUID().toString()

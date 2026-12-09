@@ -32,7 +32,11 @@ object Prefs {
     private const val KEY_THEME = "theme_mode"
     private const val KEY_HISTORY = "search_history"
     private const val KEY_TAB = "last_tab"
+    private const val KEY_TAB_ROUTE = "last_tab_route"
     private const val HISTORY_MAX = 10
+
+    /** 旧版本用下标记录上次的 tab：0 文章 / 1 数据库 */
+    private const val LEGACY_TAB_DATABASES = "databases"
 
     private lateinit var sp: SharedPreferences
 
@@ -93,9 +97,18 @@ object Prefs {
         sp.edit().putString(KEY_HISTORY, JSONArray(list).toString()).apply()
     }
 
-    fun lastTab(): Int = if (::sp.isInitialized) sp.getInt(KEY_TAB, 0) else 0
+    /**
+     * 上次停留的 tab（路由名）。早前存的是下标，1 表示数据库页 —— 底部导航加了「收藏」
+     * 之后下标会整体位移（1 变成收藏页），所以旧数据要在读的时候翻译成路由，
+     * 否则老用户升级后会莫名停在收藏页。
+     */
+    fun lastTabRoute(): String? {
+        if (!::sp.isInitialized) return null
+        sp.getString(KEY_TAB_ROUTE, null)?.takeIf { it.isNotBlank() }?.let { return it }
+        return if (sp.getInt(KEY_TAB, 0) == 1) LEGACY_TAB_DATABASES else null
+    }
 
-    fun setLastTab(index: Int) {
-        if (::sp.isInitialized) sp.edit().putInt(KEY_TAB, index).apply()
+    fun setLastTabRoute(route: String) {
+        if (::sp.isInitialized) sp.edit().putString(KEY_TAB_ROUTE, route).apply()
     }
 }

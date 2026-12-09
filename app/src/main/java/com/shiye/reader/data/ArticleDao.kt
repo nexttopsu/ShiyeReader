@@ -12,6 +12,12 @@ object ArticleDao {
 
     const val PAGE_SIZE = 30
 
+    /**
+     * 收藏表名。收藏记在**当前库自己的文件里**，所以换库就换一套收藏，
+     * 库文件被导出/重导时收藏也跟着走，不需要另外对账。
+     */
+    private const val FAVORITE_TABLE = "shiye_favorite"
+
     private const val LIST_COLUMNS = """
         a.id AS id,
         COALESCE(a.title, '') AS title,
@@ -92,26 +98,32 @@ object ArticleDao {
         }
     }
 
+    /**
+     * 游标值必须和 SQL 里的排序表达式算出同一个结果。
+     *
+     * [SortField.ARTICLE_TIME] 的 SQL 是
+     * `COALESCE(NULLIF(a.articleTime,''), NULLIF(a.createdAt,''), '')`：
+     * 采集器把 articleTime 写成空字符串（不是 NULL）时，库里排序用的是 createdAt。
+     * 以前这里用 `articleTime ?: createdAt`，空串会被当成有效值，游标记成 ""，
+     * 下一页条件 `< ''` 恒不成立 —— 列表到第一页就静默结束。
+     */
     fun cursorOf(filter: ArticleFilter, item: ArticleListItem): PageCursor {
+        fun String?.nonEmpty(): String? = this?.takeIf { it.isNotEmpty() }
         val value = when (filter.sort) {
             SortField.ID -> item.id.toString()
-            SortField.ARTICLE_TIME -> (item.articleTime ?: item.createdAt).orEmpty()
+            SortField.ARTICLE_TIME ->
+                item.articleTime.nonEmpty() ?: item.createdAt.nonEmpty() ?: ""
             SortField.CREATED_AT -> item.createdAt.orEmpty()
         }
         return PageCursor(value, item.id)
     }
 
     private fun buildWhere(out: StringBuilder, args: MutableList<String>, f: ArticleFilter) {
+        // 只搜标题：正文是个几十 KB 的 TEXT，LIKE '%kw%' 是全表扫，
+        // 每敲一个字都要扫一遍所有文章的全文，数据量一大就卡。
         if (f.query.isNotBlank()) {
-            val like = "%" + escapeLike(f.query.trim()) + "%"
-            out.append(
-                " AND (a.title LIKE ? ESCAPE '\\'" +
-                    " OR a.summary LIKE ? ESCAPE '\\'" +
-                    " OR a.content LIKE ? ESCAPE '\\')"
-            )
-            args += like
-            args += like
-            args += like
+            out.append(" AND a.title LIKE ? ESCAPE '\\'")
+            args += "%" + escapeLike(f.query.trim()) + "%"
         }
         f.siteId?.let {
             out.append(" AND a.siteId = ?")
@@ -277,6 +289,111 @@ object ArticleDao {
         }
     }
 
+    // ---------------------------------------------------------------- 收藏
+
+    /** 收藏列表一页 + 下一页游标（游标值是这一页最后一条的收藏时间） */
+    data class FavoritePage(val items: List<ArticleListItem>, val hasMore: Boolean, val lastKey: PageCursor?)
+
+    /** 没收藏过的库不会有这张表 —— 不主动写库文件，导入的原文件保持原样 */
+    private fun hasFavoriteTable(db: SQLiteDatabase): Boolean {
+        db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            arrayOf(FAVORITE_TABLE)
+        ).use { return it.moveToFirst() }
+    }
+
+    private fun ensureFavoriteTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $FAVORITE_TABLE (
+                articleId INTEGER PRIMARY KEY,
+                favoritedAt TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
+    fun isFavorite(db: SQLiteDatabase, id: Long): Boolean {
+        if (!hasFavoriteTable(db)) return false
+        db.rawQuery(
+            "SELECT 1 FROM $FAVORITE_TABLE WHERE articleId = ? LIMIT 1",
+            arrayOf(id.toString())
+        ).use { return it.moveToFirst() }
+    }
+
+    /**
+     * 收藏 / 取消收藏。重复收藏用 INSERT OR REPLACE 刷新 favoritedAt，
+     * 于是「再收藏一次」会重新排到收藏列表最前面。
+     */
+    fun setFavorite(db: SQLiteDatabase, id: Long, favorite: Boolean) {
+        ensureFavoriteTable(db)
+        if (favorite) {
+            db.execSQL(
+                "INSERT OR REPLACE INTO $FAVORITE_TABLE (articleId, favoritedAt) VALUES (?, ?)",
+                arrayOf<Any>(id, TimeText.nowIso())
+            )
+        } else {
+            db.execSQL(
+                "DELETE FROM $FAVORITE_TABLE WHERE articleId = ?",
+                arrayOf<Any>(id)
+            )
+        }
+    }
+
+    /**
+     * 收藏列表：按收藏时间倒序（最近收藏的在最前），keyset 分页。
+     * 只 JOIN article，文章被删掉后收藏行自然查不出来（撤销恢复后又会回来）。
+     */
+    fun favoritePage(
+        db: SQLiteDatabase,
+        after: PageCursor? = null,
+        limit: Int = PAGE_SIZE
+    ): FavoritePage {
+        if (!hasFavoriteTable(db)) return FavoritePage(emptyList(), false, null)
+
+        val where = StringBuilder()
+        val args = mutableListOf<String>()
+        after?.let {
+            where.append(" AND (f.favoritedAt < ? OR (f.favoritedAt = ? AND a.id < ?))")
+            args += it.sortValue
+            args += it.sortValue
+            args += it.id.toString()
+        }
+
+        val sql = """
+            SELECT $LIST_COLUMNS, f.favoritedAt AS favoritedAt
+            $FROM_LIST
+            JOIN $FAVORITE_TABLE f ON f.articleId = a.id
+            WHERE 1=1 $where
+            ORDER BY f.favoritedAt DESC, a.id DESC
+            LIMIT ${limit + 1}
+        """
+
+        // 排序键 favoritedAt 不在 ArticleListItem 里，跟着行一起收，最后一行的值就是下一页游标
+        val rows = mutableListOf<Pair<ArticleListItem, String>>()
+        db.rawQuery(sql, args.toTypedArray()).use { c ->
+            val timeIndex = c.getColumnIndexOrThrow("favoritedAt")
+            while (c.moveToNext()) {
+                val favoritedAt = if (c.isNull(timeIndex)) "" else c.getString(timeIndex).orEmpty()
+                rows += mapItem(c) to favoritedAt
+            }
+        }
+        val hasMore = rows.size > limit
+        val visible = if (hasMore) rows.subList(0, limit) else rows
+        val lastKey = visible.lastOrNull()?.let { PageCursor(it.second, it.first.id) }
+        return FavoritePage(visible.map { it.first }, hasMore, lastKey)
+    }
+
+    fun favoriteCount(db: SQLiteDatabase): Int {
+        if (!hasFavoriteTable(db)) return 0
+        db.rawQuery(
+            "SELECT COUNT(*) FROM $FAVORITE_TABLE f JOIN article a ON a.id = f.articleId",
+            null
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
     // ---------------------------------------------------------------- 删除 / 撤销
 
     private val ALL_COLUMNS = arrayOf(
@@ -284,17 +401,33 @@ object ArticleDao {
         "author", "summary", "content", "rawHtml", "coverUrl", "extra", "detailStatus", "articleTime"
     )
 
-    /** 删除前把整行读进内存，用于撤销 */
-    fun readRows(db: SQLiteDatabase, ids: Collection<Long>): List<ArticleRow> {
-        if (ids.isEmpty()) return emptyList()
-        val cols = ALL_COLUMNS.joinToString(", ")
+    /**
+     * 表里实际存在的列（按 [ALL_COLUMNS] 的顺序过滤）。
+     *
+     * 早期版本的导出文件可能没有 `updatedAt` / `taskId`。这两个列只在撤销回写时用到，
+     * 为此直接拒绝整个库太粗暴；这里只取交集，缺列就不碰它，删除/撤销照常工作。
+     */
+    private fun existingColumns(db: SQLiteDatabase): List<String> {
+        val found = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info(article)", null).use { c ->
+            while (c.moveToNext()) c.getStringOrNull(1)?.let { found += it }
+        }
+        return ALL_COLUMNS.filter { it in found }
+    }
+
+    /** 删除前把整行读进内存，用于撤销；返回实际读到的列名与数据 */
+    fun readRows(db: SQLiteDatabase, ids: Collection<Long>): Pair<List<String>, List<ArticleRow>> {
+        if (ids.isEmpty()) return emptyList<String>() to emptyList()
+        val cols = existingColumns(db)
+        if (cols.isEmpty()) return emptyList<String>() to emptyList()
+        val colList = cols.joinToString(", ")
         val placeholders = ids.joinToString(",") { "?" }
         val args = ids.map { it.toString() }.toTypedArray()
         val out = mutableListOf<ArticleRow>()
-        db.rawQuery("SELECT $cols FROM article WHERE id IN ($placeholders)", args).use { c ->
+        db.rawQuery("SELECT $colList FROM article WHERE id IN ($placeholders)", args).use { c ->
             while (c.moveToNext()) {
-                val values = arrayOfNulls<Any?>(ALL_COLUMNS.size)
-                for (i in ALL_COLUMNS.indices) {
+                val values = arrayOfNulls<Any?>(cols.size)
+                for (i in cols.indices) {
                     values[i] = when (c.getType(i)) {
                         Cursor.FIELD_TYPE_NULL -> null
                         Cursor.FIELD_TYPE_INTEGER -> c.getLong(i)
@@ -306,7 +439,7 @@ object ArticleDao {
                 out += ArticleRow(values)
             }
         }
-        return out
+        return cols to out
     }
 
     /** 事务删除，每 100 条一批 */
@@ -330,11 +463,11 @@ object ArticleDao {
         return deleted
     }
 
-    /** 撤销：按原 id INSERT OR REPLACE 回写（含 content / rawHtml） */
-    fun restore(db: SQLiteDatabase, rows: List<ArticleRow>): Int {
-        if (rows.isEmpty()) return 0
-        val cols = ALL_COLUMNS.joinToString(", ")
-        val placeholders = ALL_COLUMNS.joinToString(",") { "?" }
+    /** 撤销：按原 id INSERT OR REPLACE 回写（含 content / rawHtml），列名沿用删除时那份 */
+    fun restore(db: SQLiteDatabase, columns: List<String>, rows: List<ArticleRow>): Int {
+        if (rows.isEmpty() || columns.isEmpty()) return 0
+        val cols = columns.joinToString(", ")
+        val placeholders = columns.joinToString(",") { "?" }
         val sql = "INSERT OR REPLACE INTO article ($cols) VALUES ($placeholders)"
         var restored = 0
         db.beginTransaction()
@@ -343,7 +476,7 @@ object ArticleDao {
                 val stmt = db.compileStatement(sql)
                 stmt.use {
                     chunk.forEach { row ->
-                        for (i in ALL_COLUMNS.indices) {
+                        for (i in columns.indices) {
                             val index = i + 1
                             when (val v = row.values.getOrNull(i)) {
                                 null -> it.bindNull(index)

@@ -49,16 +49,32 @@ object LibraryRepository {
 
     suspend fun articleCount(): Result<Int> = io { ArticleDao.articleCount(db()) }
 
-    /** 删除前抓整行（含 content/rawHtml），删除后返回撤销数据 */
-    suspend fun deleteWithUndo(ids: Collection<Long>): Result<PendingUndo> = io {
-        val rows = ArticleDao.readRows(db(), ids)
-        ArticleDao.delete(db(), ids)
+    // ---------------------------------------------------------------- 收藏
+
+    suspend fun isFavorite(id: Long): Result<Boolean> = io { ArticleDao.isFavorite(db(), id) }
+
+    /** 收藏状态写在当前库文件里，成功后广播 revision，收藏页据此刷新 */
+    suspend fun setFavorite(id: Long, favorite: Boolean): Result<Boolean> = io {
+        ArticleDao.setFavorite(db(), id, favorite)
         AppDatabase.bump()
-        PendingUndo(rows, rows.size)
+        favorite
     }
 
-    suspend fun undo(rows: List<ArticleRow>): Result<Int> = io {
-        ArticleDao.restore(db(), rows).also { AppDatabase.bump() }
+    suspend fun favoritePage(after: PageCursor?, limit: Int = ArticleDao.PAGE_SIZE): Result<ArticleDao.FavoritePage> =
+        io { ArticleDao.favoritePage(db(), after, limit) }
+
+    suspend fun favoriteCount(): Result<Int> = io { ArticleDao.favoriteCount(db()) }
+
+    /** 删除前抓整行（含 content/rawHtml），删除后返回撤销数据 */
+    suspend fun deleteWithUndo(ids: Collection<Long>): Result<PendingUndo> = io {
+        val (columns, rows) = ArticleDao.readRows(db(), ids)
+        ArticleDao.delete(db(), ids)
+        AppDatabase.bump()
+        PendingUndo(columns = columns, rows = rows, count = rows.size)
+    }
+
+    suspend fun undo(pending: PendingUndo): Result<Int> = io {
+        ArticleDao.restore(db(), pending.columns, pending.rows).also { AppDatabase.bump() }
     }
 
     suspend fun importFromUri(context: Context, uri: Uri): Result<ImportService.Result> = withContext(Dispatchers.IO) {

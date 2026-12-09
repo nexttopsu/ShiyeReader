@@ -6,6 +6,9 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
+/** 空行分段；编译一次复用，避免每次取正文都重新构造 Regex */
+private val PARAGRAPH_BREAK = Regex("\\r?\\n\\s*\\r?\\n")
+
 /** 站点下拉项 / 筛选项 */
 data class SiteRef(val id: Long, val name: String)
 
@@ -111,7 +114,7 @@ data class ArticleDetail(
         get() {
             val body = content.orEmpty()
             if (body.isBlank()) return emptyList()
-            return body.split(Regex("\\r?\\n\\s*\\r?\\n"))
+            return body.split(PARAGRAPH_BREAK)
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
         }
@@ -139,8 +142,17 @@ data class ArticleDetail(
 /** 删除前抓取的整行数据，用于撤销（含 content / rawHtml） */
 data class ArticleRow(val values: Array<Any?>)
 
-/** 一次删除操作的撤销数据 */
-data class PendingUndo(val rows: List<ArticleRow>, val count: Int)
+/**
+ * 一次删除操作的撤销数据。
+ *
+ * [columns] 记录这次实际读到的列：不同版本的导出文件可能没有 updatedAt / taskId，
+ * 回写时按同一份列名绑定，就不会去碰库里不存在的列。
+ */
+data class PendingUndo(
+    val columns: List<String>,
+    val rows: List<ArticleRow>,
+    val count: Int
+)
 
 /** 分页游标（keyset 分页，绝不用 LIMIT/OFFSET） */
 data class PageCursor(val sortValue: String, val id: Long)

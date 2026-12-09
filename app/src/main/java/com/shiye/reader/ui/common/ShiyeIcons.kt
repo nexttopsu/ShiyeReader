@@ -93,6 +93,23 @@ object ShiyeIcons {
         }
     }
 
+    /** 书签（未收藏）：只描边，和底栏「收藏」共用 */
+    val Bookmark: ImageVector by lazy {
+        icon("Bookmark") {
+            line(BOOKMARK_PATH, 1.7f)
+        }
+    }
+
+    /** 书签（已收藏）：实心，和描边版是同一个外形，切换时不会跳动 */
+    val BookmarkFilled: ImageVector by lazy {
+        icon("BookmarkFilled") {
+            fill(BOOKMARK_PATH)
+        }
+    }
+
+    private const val BOOKMARK_PATH =
+        "M6.6,3.8 h10.8 a1.4,1.4 0 0 1 1.4,1.4 v15.2 l-6.8,-4.3 l-6.8,4.3 v-15.2 a1.4,1.4 0 0 1 1.4,-1.4 z"
+
     val SearchOff: ImageVector by lazy {
         icon("SearchOff") {
             line("M10.6,3.6 a7,7 0 1 1 -0.01,0", 1.8f)

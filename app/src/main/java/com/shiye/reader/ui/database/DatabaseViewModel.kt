@@ -36,7 +36,10 @@ class DatabaseViewModel(app: Application) : AndroidViewModel(app) {
         val importingName: String? = null,
         val switching: Boolean = false,
         val initialized: Boolean = false,
-        val download: DownloadState? = null
+        val download: DownloadState? = null,
+        /** 磁盘上有、registry 里没有的库文件数量（registry 损坏时可一键恢复） */
+        val orphanCount: Int = 0,
+        val recovering: Boolean = false
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -60,6 +63,11 @@ class DatabaseViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             AppDatabase.busy.collect { busy ->
                 _state.update { it.copy(switching = busy) }
+            }
+        }
+        viewModelScope.launch {
+            AppDatabase.orphans.collect { list ->
+                _state.update { it.copy(orphanCount = list.size) }
             }
         }
         viewModelScope.launch {
@@ -181,6 +189,24 @@ class DatabaseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun isCurrent(entry: DbEntry): Boolean = entry.id == _state.value.currentId
+
+    /** 把磁盘上未登记的库文件重新收编（registry.json 丢失或写坏时的兜底） */
+    fun recoverOrphans() {
+        if (_state.value.recovering) return
+        viewModelScope.launch {
+            _state.update { it.copy(recovering = true) }
+            val result = AppDatabase.recoverOrphans()
+            _state.update { it.copy(recovering = false) }
+            result.fold(
+                onSuccess = { count ->
+                    AppMessages.message(
+                        if (count > 0) "已恢复 $count 个数据库" else "没有找到可恢复的库文件"
+                    )
+                },
+                onFailure = { e -> AppMessages.message(e.message ?: "恢复失败") }
+            )
+        }
+    }
 
     fun resetImportState() {
         _state.update { it.copy(importing = false, importingName = null) }

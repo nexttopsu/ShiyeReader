@@ -24,8 +24,9 @@ class DetailViewModel(
         val loading: Boolean = true,
         val detail: ArticleDetail? = null,
         val error: String? = null,
-        val deleted: Boolean = false,
-        val message: String? = null
+        val message: String? = null,
+        val favorited: Boolean = false,
+        val favoriteBusy: Boolean = false
     )
 
     private val articleId: Long = savedState.get<Long>("id") ?: -1L
@@ -61,6 +62,41 @@ class DetailViewModel(
                     _state.update { it.copy(loading = false, error = e.message ?: "读取失败") }
                 }
             )
+            // 收藏状态单独读：库打不开时正文本来也读不出来，这里的失败不用再弹一次
+            if (_state.value.detail != null) {
+                LibraryRepository.isFavorite(articleId).onSuccess { on ->
+                    _state.update { it.copy(favorited = on) }
+                }
+            }
+        }
+    }
+
+    /**
+     * 收藏 / 取消收藏。先落库再改 UI：写入失败（库被占用等）时按钮不该假装已经切换。
+     */
+    fun toggleFavorite() {
+        val detail = _state.value.detail ?: return
+        val snapshot = _state.value
+        if (snapshot.favoriteBusy) return
+        val next = !snapshot.favorited
+        _state.update { it.copy(favoriteBusy = true) }
+        viewModelScope.launch {
+            LibraryRepository.setFavorite(detail.id, next).fold(
+                onSuccess = {
+                    _state.update {
+                        it.copy(
+                            favorited = next,
+                            favoriteBusy = false,
+                            message = if (next) "已加入收藏" else "已取消收藏"
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    _state.update {
+                        it.copy(favoriteBusy = false, message = e.message ?: "操作失败")
+                    }
+                }
+            )
         }
     }
 
@@ -69,7 +105,13 @@ class DetailViewModel(
         _state.update { it.copy(message = null) }
     }
 
-    /** 单条删除：抓整行给撤销用，再删 */
+    /**
+     * 单条删除：抓整行给撤销用，再删。
+     *
+     * 删除成功后由 [onRemoved] 负责返回上一页（只此一处返回）。
+     * 以前这里还会把 `deleted` 置 true、页面再补一个 LaunchedEffect 调 onBack()，
+     * 等于在一次删除里 pop 两次 —— 转场动画期间第二次很可能把列表页也退掉。
+     */
     fun delete(onRemoved: (Set<Long>) -> Unit) {
         val detail = _state.value.detail ?: return
         viewModelScope.launch {
@@ -77,7 +119,6 @@ class DetailViewModel(
                 onSuccess = { undo ->
                     UndoStore.offer(undo)
                     onRemoved(setOf(detail.id))
-                    _state.update { it.copy(deleted = true) }
                 },
                 onFailure = { e ->
                     _state.update { it.copy(message = e.message ?: "删除失败") }

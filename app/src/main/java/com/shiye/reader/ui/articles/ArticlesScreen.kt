@@ -1,7 +1,6 @@
 package com.shiye.reader.ui.articles
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
@@ -83,7 +82,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -100,6 +98,7 @@ import com.shiye.reader.data.UndoStore
 import com.shiye.reader.ui.common.ArticleListSkeleton
 import com.shiye.reader.ui.common.EmptyState
 import com.shiye.reader.ui.common.ErrorState
+import com.shiye.reader.ui.common.ListEntrance
 import com.shiye.reader.ui.common.MetaDivider
 import kotlinx.coroutines.delay
 import java.time.Instant
@@ -343,7 +342,7 @@ private fun ArticleList(
         ) {
             itemsIndexed(items, key = { _, item -> item.id }) { index, item ->
                 Column(modifier = Modifier.animateItem()) {
-                    Entrance(index = index, enabled = entranceWindow) {
+                    ListEntrance(index = index, enabled = entranceWindow) {
                         ArticleCard(
                             item = item,
                             query = query,
@@ -403,29 +402,7 @@ private fun ArticleList(
     }
 }
 
-/** 首屏错位淡入：每项延迟 30ms，最多 8 项；只用透明度+位移，避免影响 item 测量 */
-@Composable
-private fun Entrance(index: Int, enabled: Boolean, content: @Composable () -> Unit) {
-    var target by remember { mutableStateOf(if (enabled) 0f else 1f) }
-    val alpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = target,
-        animationSpec = tween(durationMillis = 260)
-    )
-    LaunchedEffect(Unit) {
-        if (enabled) {
-            delay((index.coerceAtMost(7) * 30).toLong())
-            target = 1f
-        }
-    }
-    Box(
-        modifier = Modifier.graphicsLayer {
-            this.alpha = alpha
-            translationY = (1f - alpha) * 24f
-        }
-    ) {
-        content()
-    }
-}
+/** 首屏错位淡入由 common/Components.kt 的 ListEntrance 提供，收藏列表复用同一份 */
 
 @Composable
 private fun NoResultState(hasFilters: Boolean, onReset: () -> Unit) {
@@ -504,7 +481,7 @@ private fun SearchTopBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .focusRequester(focusRequester),
-                placeholder = { Text("搜索标题、摘要或正文", style = MaterialTheme.typography.bodyMedium) },
+                placeholder = { Text("搜索标题", style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge,
                 colors = TextFieldDefaults.colors(

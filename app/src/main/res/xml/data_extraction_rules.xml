@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  filesDir/db/ 里放的是 registry.json + 每个导入库的一份完整副本，动辄几十上百 MB，
+  远超 Auto Backup 单应用 25 MB 的配额：真备份时会被静默跳过，恢复后反而可能只剩
+  registry.json 而没有对应的 .db 文件，列表里点进去就报「数据库文件已丢失」。
+  所以这里整目录排除，只让偏好设置跟着备份 —— 恢复后库需要重新导入，但状态是干净的。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="db/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="db/" />
+    </device-transfer>
+</data-extraction-rules>

@@ -50,6 +50,8 @@ import com.shiye.reader.ui.articles.ArticlesViewModel
 import com.shiye.reader.ui.articles.DetailViewModel
 import com.shiye.reader.ui.database.DatabaseScreen
 import com.shiye.reader.ui.database.DatabaseViewModel
+import com.shiye.reader.ui.favorites.FavoritesScreen
+import com.shiye.reader.ui.favorites.FavoritesViewModel
 import com.shiye.reader.ui.scan.ScanScreen
 import com.shiye.reader.ui.settings.SettingsSheet
 import com.shiye.reader.ui.theme.ShiyeTheme
@@ -57,6 +59,7 @@ import kotlinx.coroutines.flow.StateFlow
 import com.shiye.reader.ui.common.ShiyeIcons
 
 private const val ROUTE_ARTICLES = "articles"
+private const val ROUTE_FAVORITES = "favorites"
 private const val ROUTE_DATABASES = "databases"
 private const val ROUTE_DETAIL = "article"
 private const val ROUTE_SCAN = "scan"
@@ -73,12 +76,17 @@ fun ShiyeReaderApp(
     ShiyeTheme(themeMode = settings.themeMode) {
         val navController = rememberNavController()
         val articlesViewModel: ArticlesViewModel = viewModel()
+        val favoritesViewModel: FavoritesViewModel = viewModel()
         val databaseViewModel: DatabaseViewModel = viewModel()
         val databaseState by databaseViewModel.state.collectAsStateWithLifecycle()
         val snackbarHostState = remember { SnackbarHostState() }
 
         var settingsOpen by remember { mutableStateOf(false) }
-        val startRoute = remember { if (Prefs.lastTab() == 1) ROUTE_DATABASES else ROUTE_ARTICLES }
+        // 上次停留的 tab 现在按路由记（早前存下标，加了「收藏」后 1 的含义会变）
+        val startRoute = remember {
+            val saved = Prefs.lastTabRoute()
+            if (saved == ROUTE_FAVORITES || saved == ROUTE_DATABASES) saved else ROUTE_ARTICLES
+        }
 
         // Android 17 起访问内网（扫码导入的 192.168.x.x）要 ACCESS_LOCAL_NETWORK，
         // 没有时系统直接掐断连接、只表现为超时，所以扫码和手动输链接都先过这道闸。
@@ -106,7 +114,9 @@ fun ShiyeReaderApp(
 
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
-        val showBottomBar = currentRoute == ROUTE_ARTICLES || currentRoute == ROUTE_DATABASES
+        val showBottomBar = currentRoute == ROUTE_ARTICLES ||
+            currentRoute == ROUTE_FAVORITES ||
+            currentRoute == ROUTE_DATABASES
 
         // 全局提示（导入结果、切换询问、删除结果）
         LaunchedEffect(Unit) {
@@ -156,14 +166,15 @@ fun ShiyeReaderApp(
                 if (showBottomBar) {
                     val tabs = listOf(
                         TabItem(ROUTE_ARTICLES, "文章", ShiyeIcons.MenuBook),
+                        TabItem(ROUTE_FAVORITES, "收藏", ShiyeIcons.Bookmark),
                         TabItem(ROUTE_DATABASES, "数据库", ShiyeIcons.Storage)
                     )
                     NavigationBar {
-                        tabs.forEachIndexed { index, tab ->
+                        tabs.forEach { tab ->
                             NavigationBarItem(
                                 selected = currentRoute == tab.route,
                                 onClick = {
-                                    Prefs.setLastTab(index)
+                                    Prefs.setLastTabRoute(tab.route)
                                     if (currentRoute != tab.route) {
                                         navController.navigate(tab.route) {
                                             popUpTo(navController.graph.findStartDestination().id) {
@@ -195,7 +206,21 @@ fun ShiyeReaderApp(
                             onOpenArticle = { id -> navController.navigate("$ROUTE_DETAIL/$id") },
                             onOpenSettings = { settingsOpen = true },
                             onGoToDatabases = {
-                                Prefs.setLastTab(1)
+                                Prefs.setLastTabRoute(ROUTE_DATABASES)
+                                navController.navigate(ROUTE_DATABASES) {
+                                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        )
+                    }
+
+                    composable(ROUTE_FAVORITES) {
+                        FavoritesScreen(
+                            viewModel = favoritesViewModel,
+                            onOpenArticle = { id -> navController.navigate("$ROUTE_DETAIL/$id") },
+                            onGoToDatabases = {
+                                Prefs.setLastTabRoute(ROUTE_DATABASES)
                                 navController.navigate(ROUTE_DATABASES) {
                                     popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                                     launchSingleTop = true

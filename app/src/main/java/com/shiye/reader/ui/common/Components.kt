@@ -3,6 +3,7 @@ package com.shiye.reader.ui.common
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -27,12 +28,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -41,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shiye.reader.data.DetailStatus
+import kotlinx.coroutines.delay
 
 // ------------------------------------------------------------------ 高亮
 
@@ -118,6 +125,35 @@ fun StatusLabel(status: String?, modifier: Modifier = Modifier) {
             color = scheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
         )
+    }
+}
+
+// ------------------------------------------------------------------ 列表入场动画
+
+/**
+ * 首屏错位淡入：每项延迟 30ms，最多 8 项；只用透明度+位移，避免影响 item 测量。
+ * 文章列表和收藏列表共用同一份，两处的手感才不会变。
+ */
+@Composable
+fun ListEntrance(index: Int, enabled: Boolean, content: @Composable () -> Unit) {
+    var target by remember { mutableStateOf(if (enabled) 0f else 1f) }
+    val alpha by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 260)
+    )
+    LaunchedEffect(Unit) {
+        if (enabled) {
+            delay((index.coerceAtMost(7) * 30).toLong())
+            target = 1f
+        }
+    }
+    Box(
+        modifier = Modifier.graphicsLayer {
+            this.alpha = alpha
+            translationY = (1f - alpha) * 24f
+        }
+    ) {
+        content()
     }
 }
 

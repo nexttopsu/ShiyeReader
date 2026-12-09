@@ -56,8 +56,10 @@ import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -85,7 +87,9 @@ import com.shiye.reader.ui.common.ShimmerBox
 import com.shiye.reader.ui.common.StatusLabel
 import com.shiye.reader.ui.theme.readingGap
 import com.shiye.reader.ui.theme.readingStyle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shiye.reader.ui.common.ShiyeIcons
 import com.shiye.reader.ui.html.Html
 import com.shiye.reader.ui.html.HtmlBlock
@@ -194,10 +198,6 @@ fun ArticleDetailScreen(
         }
     }
 
-    LaunchedEffect(state.deleted) {
-        if (state.deleted) onBack()
-    }
-
     LaunchedEffect(state.message) {
         val message = state.message ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
@@ -211,8 +211,11 @@ fun ArticleDetailScreen(
         topBar = {
             LargeTopAppBar(
                 title = {
-                    // 折叠后顶部栏只有一行高度，标题过长时收成单行省略，避免换行挤在一起
-                    val collapsed = scrollBehavior.state.collapsedFraction > 0.5f
+                    // 折叠后顶部栏只有一行高度，标题过长时收成单行省略，避免换行挤在一起。
+                    // 用 derivedStateOf 包一层：直接读 collapsedFraction 会让标题在折叠过程中每帧重组。
+                    val collapsed by remember {
+                        derivedStateOf { scrollBehavior.state.collapsedFraction > 0.5f }
+                    }
                     Text(
                         text = state.detail?.title ?: "文章",
                         maxLines = if (collapsed) 1 else 2,
@@ -295,8 +298,9 @@ fun ArticleDetailScreen(
                     exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 })
                 ) {
                     DetailActionBar(
-                        hasUrl = !state.detail?.url.isNullOrBlank(),
-                        onOriginal = { openOriginal(state.detail?.url) },
+                        favorited = state.favorited,
+                        favoriteBusy = state.favoriteBusy,
+                        onToggleFavorite = viewModel::toggleFavorite,
                         onCopy = {
                             val url = state.detail?.url
                             if (url.isNullOrBlank()) {
@@ -340,14 +344,16 @@ fun ArticleDetailScreen(
     }
 }
 
+/** 详情页正文的解析结果：有 HTML 块就渲染块，否则退回按空行分段的纯文本 */
+private data class BodyContent(val blocks: List<HtmlBlock>, val paragraphs: List<String>)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailContent(
     detail: ArticleDetail,
     fontScale: FontScale,
     scrollState: ScrollState
-) {
-    val scheme = MaterialTheme.colorScheme
+) {    val scheme = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -416,60 +422,80 @@ private fun DetailContent(
             detail.content?.takeIf { Html.looksLikeHtml(it) }
                 ?: detail.rawHtml?.takeIf { Html.looksLikeHtml(it) }
         }
-        val blocks = remember(htmlSource, scheme.primary) {
-            htmlSource?.let { Html.parse(Html.bodyOf(it), scheme.primary, detail.url) }.orEmpty()
-        }
-        // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
-        val bodyBlocks = remember(blocks, detail.title) {
-            val first = blocks.firstOrNull()
-            if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
-                blocks.drop(1)
-            } else {
-                blocks
+        // 解析放后台：rawHtml 可能是整页 HTML（几百 KB），写在 remember 里等于在组合期
+        // 同步跑，长页面首帧必然掉帧。解析中为 null，先留白，避免闪一下纯文本兜底。
+        val body by produceState<BodyContent?>(
+            initialValue = null,
+            htmlSource,
+            detail.title,
+            detail.url,
+            scheme.primary
+        ) {
+            value = withContext(Dispatchers.Default) {
+                val source = htmlSource
+                if (source == null) {
+                    BodyContent(emptyList(), detail.paragraphs)
+                } else {
+                    val blocks = Html.parse(Html.bodyOf(source), scheme.primary, detail.url)
+                    // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
+                    val first = blocks.firstOrNull()
+                    val trimmed = if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
+                        blocks.drop(1)
+                    } else {
+                        blocks
+                    }
+                    BodyContent(trimmed, detail.paragraphs)
+                }
             }
         }
-        val paragraphs = detail.paragraphs
         // 纯文本兜底分支的段间距要和 HtmlBody 保持一致，都按字号取 1em
         val bodyStyle = readingStyle(fontScale.detailSp)
         val gap = readingGap(bodyStyle)
 
-        when {
-            bodyBlocks.isNotEmpty() -> SelectionContainer {
-                HtmlBody(
-                    blocks = bodyBlocks,
-                    style = bodyStyle,
-                    color = scheme.onSurface
-                )
-            }
+        when (val parsed = body) {
+            null -> Unit
 
-            paragraphs.isNotEmpty() -> SelectionContainer {
-                Column {
-                    paragraphs.forEach { paragraph ->
-                        Text(
-                            text = paragraph,
-                            style = bodyStyle,
-                            color = scheme.onSurface,
-                            modifier = Modifier.padding(bottom = gap)
-                        )
+            else -> when {
+                parsed.blocks.isNotEmpty() -> SelectionContainer {
+                    HtmlBody(
+                        blocks = parsed.blocks,
+                        style = bodyStyle,
+                        color = scheme.onSurface
+                    )
+                }
+
+                parsed.paragraphs.isNotEmpty() -> SelectionContainer {
+                    Column {
+                        parsed.paragraphs.forEach { paragraph ->
+                            Text(
+                                text = paragraph,
+                                style = bodyStyle,
+                                color = scheme.onSurface,
+                                modifier = Modifier.padding(bottom = gap)
+                            )
+                        }
                     }
                 }
-            }
 
-            else -> Text(
-                text = "这篇文章没有正文内容，可能还在待采集状态。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurfaceVariant
-            )
+                else -> Text(
+                    text = "这篇文章没有正文内容，可能还在待采集状态。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant
+                )
+            }
         }
 
-        Spacer(Modifier.height(28.dp))
-        Text(
-            text = "— 全文完 —",
-            style = MaterialTheme.typography.labelSmall,
-            color = scheme.outline,
-            modifier = Modifier.fillMaxWidth(),
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-        )
+        // 正文还没解析完（body == null）时不显示页脚，免得「全文完」先闪一下再被顶开
+        if (body != null) {
+            Spacer(Modifier.height(28.dp))
+            Text(
+                text = "— 全文完 —",
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.outline,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        }
         // 给悬浮操作条留出空间，避免读完时被遮住
         Spacer(Modifier.height(92.dp))
     }
@@ -477,14 +503,20 @@ private fun DetailContent(
 
 @Composable
 private fun DetailActionBar(
-    hasUrl: Boolean,
-    onOriginal: () -> Unit,
+    favorited: Boolean,
+    favoriteBusy: Boolean,
+    onToggleFavorite: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit
 ) {
     // 系统字号放到很大时，三个按钮挤在一行放不下「复制链接」，退化成短标签
     val bigFont = LocalDensity.current.fontScale > 1.5f
     val copyLabel = if (bigFont) "复制" else "复制链接"
+    val favoriteLabel = when {
+        !favorited -> "收藏"
+        bigFont -> "取消"
+        else -> "取消收藏"
+    }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -502,20 +534,25 @@ private fun DetailActionBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = onOriginal,
+                onClick = onToggleFavorite,
+                enabled = !favoriteBusy,
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = RoundedCornerShape(16.dp),
                 contentPadding = PaddingValues(horizontal = 8.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (hasUrl) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.surfaceContainerHighest,
-                    contentColor = if (hasUrl) MaterialTheme.colorScheme.onPrimary
-                    else MaterialTheme.colorScheme.outline
+                    containerColor = if (favorited) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.primary,
+                    contentColor = if (favorited) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                Icon(ShiyeIcons.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = if (favorited) ShiyeIcons.BookmarkFilled else ShiyeIcons.Bookmark,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
                 Spacer(Modifier.size(5.dp))
-                Text("原文", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(favoriteLabel, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
             Button(
