@@ -10,7 +10,13 @@ import org.json.JSONArray
 enum class FontScale(val label: String, val detailSp: Float) {
     SMALL("小", 15f),
     MEDIUM("中", 17f),
-    LARGE("大", 20f)
+    LARGE("大", 20f),
+
+    /**
+     * 特大：20 → 24sp 是 1.2 倍，正好跨过「大」还算正常阅读字号的那一档。
+     * 行高在 readingStyle 里按字号的 1.7 倍算，所以这里只给字号，间距会自己跟上。
+     */
+    XLARGE("特大", 24f)
 }
 
 enum class ThemeMode(val label: String) {
