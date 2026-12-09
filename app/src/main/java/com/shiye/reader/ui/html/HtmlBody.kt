@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.shiye.reader.data.isParagraphLike
 import com.shiye.reader.ui.theme.readingGap
 
 /**
@@ -367,12 +368,12 @@ private class Parser(
     private fun flush(keepKind: Boolean = false) {
         val built = run.build(linkColor)
         if (built != null) {
-            blocks += when (kind) {
-                Kind.HEADING -> HtmlBlock.Heading(headingLevel.coerceIn(1, 6), built)
-                Kind.QUOTE -> HtmlBlock.Quote(built)
+            when (kind) {
+                Kind.HEADING -> blocks += HtmlBlock.Heading(headingLevel.coerceIn(1, 6), built)
+                Kind.QUOTE -> blocks += HtmlBlock.Quote(built)
                 Kind.LIST -> {
                     listNumber += 1
-                    HtmlBlock.ListItem(
+                    blocks += HtmlBlock.ListItem(
                         ordered = listStack.lastOrNull() == true,
                         number = listNumber,
                         depth = (listStack.size - 1).coerceAtLeast(0),
@@ -380,14 +381,49 @@ private class Parser(
                     )
                 }
 
-                Kind.CODE -> HtmlBlock.CodeBlock(run.rawText())
-                Kind.CAPTION -> HtmlBlock.Paragraph(built)
-                Kind.NONE, Kind.PARAGRAPH -> HtmlBlock.Paragraph(built)
+                Kind.CODE -> blocks += HtmlBlock.CodeBlock(run.rawText())
+                // 段落里可能还塞着 <br> 或 \n 撑出来的多段，按同一套规则再切一次
+                Kind.CAPTION, Kind.NONE, Kind.PARAGRAPH ->
+                    splitParagraphBlock(built).forEach { blocks += HtmlBlock.Paragraph(it) }
             }
         }
         run = TextRun()
         if (!keepKind) kind = Kind.NONE else if (kind == Kind.NONE) kind = Kind.PARAGRAPH
     }
+
+    /**
+     * 一个段落块里可能还带着换行：`<br><br>` 的空行、或者正文里直接写死的 `\n`。
+     * 用和纯文本兜底相同的规则判断 —— 这些行是「一行一段」就拆成多个段落块，让它们
+     * 拿到统一的 1em 段间距；是「按宽度硬折行」就原样保留（拆开会把一句话劈成两段）。
+     */
+    private fun splitParagraphBlock(built: AnnotatedString): List<AnnotatedString> {
+        val raw = built.text
+        if (raw.indexOf('\n') < 0) return listOf(built)
+        val ranges = mutableListOf<IntRange>()
+        var lineStart = 0
+        for (i in 0..raw.length) {
+            if (i == raw.length || raw[i] == '\n') {
+                var blank = true
+                for (j in lineStart until i) if (!raw[j].isWhitespace()) { blank = false; break }
+                if (!blank) {
+                    var from = lineStart
+                    var to = i - 1
+                    // 只裁 ASCII 空白：段首的全角空格是中文小说的缩进，得留着
+                    while (from <= to && raw[from].isLineSpace()) from++
+                    while (to >= from && raw[to].isLineSpace()) to--
+                    if (to >= from) ranges += from..to
+                }
+                lineStart = i + 1
+            }
+        }
+        if (ranges.size < 2) return listOf(built)
+        val texts = ranges.map { raw.substring(it.first, it.last + 1).trim() }
+        if (!isParagraphLike(texts)) return listOf(built)
+        return ranges.map { built.subSequence(it.first, it.last + 1) }
+    }
+
+    /** 换行/半角空格/制表符 —— 段内缩进用的全角空格不算 */
+    private fun Char.isLineSpace(): Boolean = this == ' ' || this == '\t' || this == '\r' || this == '\n'
 
     private fun resolveUrl(raw: String?): String? {
         val s = raw?.trim().orEmpty()

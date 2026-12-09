@@ -6,8 +6,54 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-/** 空行分段；编译一次复用，避免每次取正文都重新构造 Regex */
-private val PARAGRAPH_BREAK = Regex("\\r?\\n\\s*\\r?\\n")
+/**
+ * 段落分隔符：空行。允许中间夹 NBSP / 全角空格 —— 采集器从 HTML 转纯文本时
+ * 常用 `&nbsp;` 或全角空格撑出"空行"，只认 `\s` 会漏掉这类分隔。
+ */
+private val PARAGRAPH_BREAK = Regex("\\r?\\n[ \\t\\u00A0\\u3000]*\\r?\\n")
+
+/** 句末标点：用来区分「一行 = 一段」和「按宽度硬折行」 */
+private val SENTENCE_END = charArrayOf(
+    '。', '！', '？', '；', '：', '…', '”', '』', '】', '）', '.', '!', '?', ';', ':', '"', '\''
+)
+
+/** 这一行是不是以句末标点收尾 */
+internal fun String.endsSentence(): Boolean {
+    val c = lastOrNull() ?: return false
+    return c in SENTENCE_END
+}
+
+/**
+ * 判断这些行到底是「一行一段」还是「按宽度硬折行」。
+ *
+ * 采集器输出两种都有：纯文本正文常常一行一段，行尾自然带句末标点；
+ * 而有些站点的正文是按显示宽度折断的，行尾通常停在句子中间。
+ * 只有多数行以句末标点收尾，才敢把每个换行当成段落边界 —— 否则会把一句话劈成两段。
+ */
+internal fun isParagraphLike(lines: List<String>): Boolean {
+    if (lines.size < 2) return false
+    val ends = lines.count { it.endsSentence() }
+    return ends * 10 >= lines.size * 6
+}
+
+/**
+ * 把正文切成段落。
+ *
+ * 主路径是空行分段。但真实采集数据里还有两种形态，必须分开处理：
+ * 1. **一段一个换行**（`P1\nP2\nP3`）：按空行切只会得到一整块，整篇粘成一片、
+ *    段间距消失 —— 所以切不出多段时按行再切一次；
+ * 2. **按宽度硬折行**：每行长度接近、行尾多数没有句末标点。这种再切会把一句话
+ *    拆成两段，所以交给 [isParagraphLike] 判断。
+ */
+private fun splitParagraphs(source: String?): List<String> {
+    val body = source.orEmpty().replace("\r\n", "\n").replace('\r', '\n')
+    if (body.isBlank()) return emptyList()
+    val byBlank = body.split(PARAGRAPH_BREAK).map { it.trim() }.filter { it.isNotEmpty() }
+    if (byBlank.size > 1) return byBlank
+    val single = byBlank.firstOrNull() ?: return emptyList()
+    val lines = single.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    return if (isParagraphLike(lines)) lines else listOf(single)
+}
 
 /** 站点下拉项 / 筛选项 */
 data class SiteRef(val id: Long, val name: String)
@@ -109,15 +155,9 @@ data class ArticleDetail(
 ) {
     val displaySite: String get() = siteName?.takeIf { it.isNotBlank() } ?: "未知来源"
 
-    /** 正文按空行分段，避免把整段塞进一个 Text 里 */
+    /** 正文按段落切分，避免把整段塞进一个 Text 里（详见 [splitParagraphs]） */
     val paragraphs: List<String>
-        get() {
-            val body = content.orEmpty()
-            if (body.isBlank()) return emptyList()
-            return body.split(PARAGRAPH_BREAK)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-        }
+        get() = splitParagraphs(content)
 
     /** extra 里的简单键值对，用于顶部 chips */
     fun extraPairs(): List<Pair<String, String>> {
