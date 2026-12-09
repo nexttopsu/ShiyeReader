@@ -93,6 +93,24 @@ object LibraryRepository {
         }
     }
 
+    /** 同名库冲突：覆盖旧库 */
+    suspend fun replaceConflict(conflict: ImportService.Conflict): Result<DbEntry> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(ImportService.replace(conflict))
+        } catch (e: Exception) {
+            Result.failure(ImportException(e.friendly()))
+        }
+    }
+
+    /** 同名库冲突：两个都留 */
+    suspend fun keepBothConflict(conflict: ImportService.Conflict): Result<DbEntry> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(ImportService.keepBoth(conflict))
+        } catch (e: Exception) {
+            Result.failure(ImportException(e.friendly()))
+        }
+    }
+
     private suspend fun <T> io(block: () -> T): Result<T> = withContext(Dispatchers.IO) {
         try {
             Result.success(block())

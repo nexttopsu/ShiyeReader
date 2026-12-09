@@ -183,8 +183,42 @@ fun DatabaseScreen(
         }
     }
 
+    // 同名库冲突：导入时发现同名但大小不同，问一句覆盖还是并存
+    state.conflict?.let { conflict ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissConflict() },
+            title = { Text("已有同名数据库") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "「${conflict.old.displayName}」已经在库里（" +
+                            "${formatSize(conflict.old.sizeBytes)} · ${conflict.old.articleCount} 篇），" +
+                            "这次的文件同名但内容不同（${formatSize(conflict.newSize)} · ${conflict.newArticleCount} 篇）。",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "替换会用新文件覆盖旧库，旧库里的收藏和撤销记录会一起消失；" +
+                            "保留两个则新增一个「${conflict.displayName}（新）」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.replaceConflict() },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) { Text("替换旧库") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.keepBothConflict() }) { Text("保留两个") }
+            }
+        )
+    }
+
     deleteTarget?.let { entry ->
         val isCurrent = viewModel.isCurrent(entry)
+
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text(if (isCurrent) "无法删除当前数据库" else "删除这个数据库？") },

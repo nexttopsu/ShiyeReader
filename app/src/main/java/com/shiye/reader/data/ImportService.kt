@@ -31,7 +31,30 @@ object ImportService {
     /** 只有撤销回写才用到，缺了按实际存在的列降级，不影响阅读 */
     private val OPTIONAL_COLUMNS = listOf("updatedAt", "taskId")
 
-    data class Result(val entry: DbEntry, val existing: Boolean)
+    data class Result(
+        val entry: DbEntry,
+        /** 同名同大小：这个库之前就导入过，[entry] 是那条旧记录 */
+        val existing: Boolean = false,
+        /** 同名不同大小：新文件已暂存，等用户决定覆盖还是并存；此时 [entry] 是旧记录 */
+        val conflict: Conflict? = null
+    )
+
+    /**
+     * 同名但内容不一样的新文件。暂存文件先留在 db 目录里（`tmp_` 前缀），
+     * 由用户选「替换」或「保留两个」后再落成正式库；两种选择都走 [resolve]，
+     * 用户直接取消则调 [discard] 把暂存文件清掉。
+     *
+     * 只存字节数和文章数，不回读文件 —— 暂存文件已经被 [validate] 打开过，
+     * 再打开一次既慢又多一次失败点。
+     */
+    class Conflict internal constructor(
+        val old: DbEntry,
+        val newSize: Long,
+        val newArticleCount: Int,
+        internal val newUserVersion: Int,
+        internal val staged: File,
+        internal val displayName: String
+    )
 
     /** 缺了哪些必需列（纯函数，单测直接调） */
     fun missingColumns(found: Collection<String>): List<String> =
@@ -101,16 +124,65 @@ object ImportService {
 
         // 2. quick_check + article 表
         val info = validate(tmp)
+        val displayName = name.substringBeforeLast('.').ifBlank { "拾页数据库" }
 
-        // 3. 重复判断：同名 + 同大小
-        val duplicate = AppDatabase.entries.value.firstOrNull {
-            it.sizeBytes == tmp.length() && it.displayName == name.substringBeforeLast('.')
-        }
-        if (duplicate != null) {
+        // 3. 重复判断：先看名字，再看大小
+        //    同名同大小 → 就是同一个库，直接提示「已导入过」；
+        //    同名不同大小 → 多半是同一个库重新导出过，交给用户决定要不要覆盖，
+        //    不再像以前那样静默留下两个一模一样的名字。
+        val sameName = AppDatabase.entries.value.filter { it.displayName == displayName }
+        sameName.firstOrNull { it.sizeBytes == tmp.length() }?.let {
             discardTmp(tmp)
-            return Result(duplicate, existing = true)
+            return Result(it, existing = true)
+        }
+        sameName.firstOrNull()?.let { older ->
+            return Result(
+                older,
+                conflict = Conflict(
+                    old = older,
+                    newSize = tmp.length(),
+                    newArticleCount = info.articleCount,
+                    newUserVersion = info.userVersion,
+                    staged = tmp,
+                    displayName = displayName
+                )
+            )
         }
 
+        return Result(land(tmp, displayName, info.articleCount, info.userVersion))
+    }
+
+    /** 冲突处理：用新文件覆盖同名旧库，库 id 和文件名都不变（正在使用的话会重新打开） */
+    suspend fun replace(conflict: Conflict): DbEntry = withContext(Dispatchers.IO) {
+        try {
+            AppDatabase.replaceFile(
+                id = conflict.old.id,
+                source = conflict.staged,
+                articleCount = conflict.newArticleCount,
+                userVersion = conflict.newUserVersion
+            ).getOrThrow()
+        } catch (e: Exception) {
+            Log.w(TAG, "replace conflict failed", e)
+            discardTmp(conflict.staged)
+            throw ImportException("替换失败：${e.message ?: "未知错误"}")
+        }
+    }
+
+    /** 冲突处理：两个都留着，新库另起一条记录（名字加「（新）」避免列表里两行完全一样） */
+    suspend fun keepBoth(conflict: Conflict): DbEntry = withContext(Dispatchers.IO) {
+        try {
+            land(conflict.staged, "${conflict.displayName}（新）", conflict.newArticleCount, conflict.newUserVersion)
+        } catch (e: Exception) {
+            Log.w(TAG, "keep both failed", e)
+            discardTmp(conflict.staged)
+            throw ImportException("导入失败：${e.message ?: "未知错误"}")
+        }
+    }
+
+    /** 用户放弃了这次导入：暂存文件连同伴生文件一起清掉 */
+    fun discard(conflict: Conflict) = discardTmp(conflict.staged)
+
+    private suspend fun land(tmp: File, displayName: String, articleCount: Int, userVersion: Int): DbEntry {
         val id = AppDatabase.newId()
         val fileName = "$id.db"
         val target = File(AppDatabase.dir, fileName)
@@ -121,15 +193,15 @@ object ImportService {
 
         val entry = DbEntry(
             id = id,
-            displayName = name.substringBeforeLast('.').ifBlank { "拾页数据库" },
+            displayName = displayName,
             fileName = fileName,
             sizeBytes = target.length(),
-            articleCount = info.articleCount,
+            articleCount = articleCount,
             importedAt = TimeText.nowIso(),
-            userVersion = info.userVersion
+            userVersion = userVersion
         )
         AppDatabase.addEntry(entry)
-        return Result(entry, existing = false)
+        return entry
     }
 
     internal class DbInfo(val articleCount: Int, val userVersion: Int)

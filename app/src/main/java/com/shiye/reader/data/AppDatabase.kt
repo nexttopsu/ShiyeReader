@@ -240,6 +240,66 @@ object AppDatabase {
         }
     }
 
+    /**
+     * 用新文件覆盖某个已有的库（同名「重新导出」后导入时用）。
+     *
+     * id 和文件名保持不变，所以 registry 里的「当前库」不会失效；如果覆盖的正是
+     * 正在使用的库，必须先关掉句柄再换文件 —— 连接还开着时替换底层文件，
+     * SQLite 会读到旧页缓存，表现为「导入了新库但文章还是旧的」。
+     *
+     * 顺序上先把源文件复制成同目录下的 `.new`，再动旧文件：复制阶段失败时旧库完好，
+     * 不会出现「旧的删了、新的没落成」的半截状态。
+     */
+    suspend fun replaceFile(id: String, source: File, articleCount: Int, userVersion: Int): Result<DbEntry> =
+        ioMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val entry = _entries.value.firstOrNull { it.id == id }
+                    ?: return@withContext Result.failure(IllegalStateException("该数据库已不存在"))
+                val target = File(dir, entry.fileName)
+                val staged = File(dir, entry.fileName + ".new")
+                val wasCurrent = _currentId.value == id || _handle.value?.entry?.id == id
+                try {
+                    source.copyTo(staged, overwrite = true)
+                    source.delete()
+
+                    if (wasCurrent) {
+                        _handle.value?.closeQuietly()
+                        _handle.value = null
+                    }
+                    // 伴生文件先删：留着旧的 -journal / -wal，SQLite 打开新文件时会拿旧日志回滚，
+                    // 那才是真的把库写坏
+                    listOf("-journal", "-wal", "-shm").forEach { suffix ->
+                        runCatching { File(target.path + suffix).delete() }
+                    }
+                    // 同目录 rename 在 Linux 上是原子覆盖，比「先删旧文件再改名」少一个
+                    // 旧库已删、新库未落成的窗口；不支持覆盖的文件系统再退回删 + 改名
+                    if (!staged.renameTo(target)) {
+                        if (target.exists() && !target.delete()) {
+                            throw java.io.IOException("无法替换数据库文件")
+                        }
+                        if (!staged.renameTo(target)) throw java.io.IOException("无法写入数据库文件")
+                    }
+
+                    val updated = entry.copy(
+                        sizeBytes = target.length(),
+                        articleCount = articleCount,
+                        importedAt = TimeText.nowIso(),
+                        userVersion = userVersion
+                    )
+                    _entries.value = _entries.value.map { if (it.id == id) updated else it }
+                    writeRegistry()
+                    if (wasCurrent) openEntryLocked(updated)
+                    bump()
+                    Result.success(updated)
+                } catch (e: Exception) {
+                    Log.w(TAG, "replace failed: ${entry.fileName}", e)
+                    runCatching { staged.delete() }
+                    if (wasCurrent) openEntryLocked(entry)
+                    Result.failure(e)
+                }
+            }
+        }
+
     suspend fun removeEntry(id: String): Result<Unit> = ioMutex.withLock {
         withContext(Dispatchers.IO) {
             if (_currentId.value == id) {

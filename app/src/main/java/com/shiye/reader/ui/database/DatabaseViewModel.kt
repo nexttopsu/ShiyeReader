@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.shiye.reader.data.AppDatabase
 import com.shiye.reader.data.AppMessages
 import com.shiye.reader.data.DbEntry
+import com.shiye.reader.data.ImportService
 import com.shiye.reader.data.LibraryRepository
 import com.shiye.reader.data.Prefs
 import com.shiye.reader.data.RemoteImportService
@@ -39,7 +40,9 @@ class DatabaseViewModel(app: Application) : AndroidViewModel(app) {
         val download: DownloadState? = null,
         /** 磁盘上有、registry 里没有的库文件数量（registry 损坏时可一键恢复） */
         val orphanCount: Int = 0,
-        val recovering: Boolean = false
+        val recovering: Boolean = false,
+        /** 导入时遇到同名不同大小的库，等用户选「替换 / 保留两个」 */
+        val conflict: ImportService.Conflict? = null
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -148,7 +151,11 @@ class DatabaseViewModel(app: Application) : AndroidViewModel(app) {
     private fun handleImportResult(result: Result<com.shiye.reader.data.ImportService.Result>) {
         result.fold(
             onSuccess = { res ->
-                if (res.existing) {
+                val conflict = res.conflict
+                if (conflict != null) {
+                    // 先别入库：同名库是覆盖还是并存只能由用户决定，暂存文件先留着
+                    _state.update { it.copy(conflict = conflict) }
+                } else if (res.existing) {
                     AppMessages.askSwitch(res.entry, alreadyImported = true)
                 } else if (AppDatabase.currentId.value == null) {
                     switchTo(res.entry.id, silent = true)
@@ -161,6 +168,52 @@ class DatabaseViewModel(app: Application) : AndroidViewModel(app) {
                 AppMessages.message(e.message ?: "导入失败")
             }
         )
+    }
+
+    // ------------------------------------------------------------ 同名库冲突
+
+    /** 用新文件覆盖同名旧库（旧库里的收藏、撤销记录会一起消失） */
+    fun replaceConflict() {
+        val conflict = _state.value.conflict ?: return
+        _state.update { it.copy(conflict = null, importing = true, importingName = conflict.old.displayName) }
+        viewModelScope.launch {
+            val result = LibraryRepository.replaceConflict(conflict)
+            _state.update { it.copy(importing = false, importingName = null) }
+            result.fold(
+                onSuccess = { entry ->
+                    AppMessages.message("已用新文件替换「${entry.displayName}」，共 ${entry.articleCount} 篇")
+                },
+                onFailure = { e -> AppMessages.message(e.message ?: "替换失败") }
+            )
+        }
+    }
+
+    /** 两个都留：新库另起一条记录 */
+    fun keepBothConflict() {
+        val conflict = _state.value.conflict ?: return
+        _state.update { it.copy(conflict = null, importing = true, importingName = "正在导入…") }
+        viewModelScope.launch {
+            val result = LibraryRepository.keepBothConflict(conflict)
+            _state.update { it.copy(importing = false, importingName = null) }
+            result.fold(
+                onSuccess = { entry ->
+                    if (AppDatabase.currentId.value == null) {
+                        switchTo(entry.id, silent = true)
+                        AppMessages.message("已导入「${entry.displayName}」，共 ${entry.articleCount} 篇")
+                    } else {
+                        AppMessages.askSwitch(entry)
+                    }
+                },
+                onFailure = { e -> AppMessages.message(e.message ?: "导入失败") }
+            )
+        }
+    }
+
+    /** 放弃这次导入（点弹窗外面或返回），暂存文件删掉，已有的库不动 */
+    fun dismissConflict() {
+        val conflict = _state.value.conflict ?: return
+        _state.update { it.copy(conflict = null) }
+        ImportService.discard(conflict)
     }
 
     // ------------------------------------------------------------ 切换 / 删除
