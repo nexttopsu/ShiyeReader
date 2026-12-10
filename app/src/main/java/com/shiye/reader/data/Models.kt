@@ -185,7 +185,6 @@ data class ArticleFilter(
     val query: String = "",
     val siteId: Long? = null,
     val categoryId: Long? = null,
-    val statuses: Set<String> = emptySet(),
     val articleFrom: String? = null,
     val articleToExclusive: String? = null,
     val createdFrom: String? = null,
@@ -195,7 +194,7 @@ data class ArticleFilter(
 ) {
     /** 除关键词外是否还有筛选条件 */
     val hasFilters: Boolean
-        get() = siteId != null || categoryId != null || statuses.isNotEmpty() ||
+        get() = siteId != null || categoryId != null ||
             articleFrom != null || articleToExclusive != null ||
             createdFrom != null || createdToExclusive != null ||
             sort != SortField.ID || ascending

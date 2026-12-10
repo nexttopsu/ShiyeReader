@@ -35,8 +35,7 @@ import coil.request.ImageRequest
 import com.shiye.reader.data.ArticleListItem
 import com.shiye.reader.data.TimeText
 import com.shiye.reader.ui.common.HighlightedText
-import com.shiye.reader.ui.common.StatusDot
-import com.shiye.reader.ui.common.StatusLabel
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -47,7 +46,9 @@ fun ArticleCard(
     selectionMode: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** 已读比例 0~1，只有「最近阅读」会传；null 时卡片下方不占任何高度 */
+    readProgress: Float? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     val container = when {
@@ -108,11 +109,14 @@ fun ArticleCard(
                     }
                     MetaDot(scheme.outline)
                     MetaText(TimeText.relative(item.timeForDisplay), scheme.onSurfaceVariant)
-                    // 状态点与状态文案绑成一个整体参与换行，避免点被单独甩到下一行
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(item.detailStatus)
-                        Spacer(Modifier.width(5.dp))
-                        StatusLabel(item.detailStatus)
+                    // 采集状态不在列表里显示：一屏十几条，状态点/状态词只会占地方；
+                    // 文章能不能看，点进去详情页顶部那枚 chip 会说清楚。
+                    // 已读进度：并进这行元信息，不额外占一行高度（只有最近阅读会传）
+                    if (readProgress != null) {
+                        val percent = (readProgress.coerceIn(0f, 1f) * 100).roundToInt()
+                            .coerceIn(1, 100)
+                        MetaDot(scheme.outline)
+                        MetaText("读到 $percent%", scheme.primary)
                     }
                 }
             }

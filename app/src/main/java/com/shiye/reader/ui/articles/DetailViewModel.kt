@@ -124,6 +124,9 @@ class DetailViewModel(
             LibraryRepository.deleteWithUndo(listOf(detail.id)).fold(
                 onSuccess = { undo ->
                     UndoStore.offer(undo)
+                    // 文章没了，阅读位置也一并清掉：id 被后来的文章复用时不会跳到别人的位置
+                    Prefs.forgetReadingPositions(listOf(detail.id))
+                    Prefs.forgetRecentReads(listOf(detail.id))
                     onRemoved(setOf(detail.id))
                 },
                 onFailure = { e ->

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,15 +17,16 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -79,17 +79,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shiye.reader.data.AppDatabase
 import com.shiye.reader.data.ArticleListItem
-import com.shiye.reader.data.DetailStatus
 import com.shiye.reader.data.FontScale
 import com.shiye.reader.data.Prefs
 import com.shiye.reader.data.SortField
@@ -98,6 +99,7 @@ import com.shiye.reader.data.UndoStore
 import com.shiye.reader.ui.common.ArticleListSkeleton
 import com.shiye.reader.ui.common.EmptyState
 import com.shiye.reader.ui.common.ErrorState
+import com.shiye.reader.ui.common.FadingScrollbar
 import com.shiye.reader.ui.common.ListEntrance
 import com.shiye.reader.ui.common.MetaDivider
 import kotlinx.coroutines.delay
@@ -141,6 +143,27 @@ fun ArticlesScreen(
         snackbarHostState.showSnackbar(message)
     }
 
+    // 批量收藏的结果。一条都没新增时说明所选本来就都收藏过了 —— 没有可撤销的东西，
+    // 提示条就不给「撤销」按钮，免得点了什么也没发生。
+    LaunchedEffect(state.favoriteDone) {
+        val done = state.favoriteDone ?: return@LaunchedEffect
+        val text = when {
+            done.added.isEmpty() -> "所选 ${done.skipped} 篇都已在收藏中"
+            done.skipped > 0 -> "已收藏 ${done.added.size} 篇，${done.skipped} 篇原来就在"
+            else -> "已收藏 ${done.added.size} 篇"
+        }
+        val result = snackbarHostState.showSnackbar(
+            message = text,
+            actionLabel = if (done.added.isNotEmpty()) "撤销" else null,
+            duration = SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.undoFavorite(done.added)
+        } else {
+            viewModel.clearFavoriteDone()
+        }
+    }
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = MaterialTheme.colorScheme.background,
@@ -150,6 +173,7 @@ fun ArticlesScreen(
                     count = state.selection.size,
                     onCancel = viewModel::exitSelection,
                     onSelectAll = viewModel::selectAll,
+                    onFavorite = viewModel::favoriteSelected,
                     onDelete = viewModel::deleteSelected
                 )
 
@@ -204,13 +228,11 @@ fun ArticlesScreen(
                 .padding(padding)
                 .fillMaxSize()
         ) {
-            if (!state.selectionMode) {
+            if (!state.selectionMode && state.hasDb) {
                 FilterChipsRow(
                     state = state,
                     onSite = viewModel::setSite,
                     onCategory = viewModel::setCategory,
-                    onToggleStatus = viewModel::toggleStatus,
-                    onClearStatuses = { viewModel.setStatuses(emptySet()) },
                     onMore = { showAdvanced = true }
                 )
             }
@@ -399,6 +421,12 @@ private fun ArticleList(
                 color = MaterialTheme.colorScheme.primary
             )
         }
+        FadingScrollbar(
+            state = listState,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 2.dp, top = 6.dp, bottom = 6.dp)
+        )
     }
 }
 
@@ -423,6 +451,7 @@ private fun SelectionTopBar(
     count: Int,
     onCancel: () -> Unit,
     onSelectAll: () -> Unit,
+    onFavorite: () -> Unit,
     onDelete: () -> Unit
 ) {
     TopAppBar(
@@ -440,6 +469,13 @@ private fun SelectionTopBar(
         actions = {
             IconButton(onClick = onSelectAll) {
                 Icon(ShiyeIcons.SelectAll, contentDescription = "全选")
+            }
+            IconButton(onClick = onFavorite, enabled = count > 0) {
+                Icon(
+                    ShiyeIcons.Bookmark,
+                    contentDescription = "收藏所选",
+                    tint = if (count > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                )
             }
             IconButton(onClick = onDelete, enabled = count > 0) {
                 Icon(
@@ -519,8 +555,6 @@ private fun FilterChipsRow(
     state: ArticlesViewModel.UiState,
     onSite: (Long?) -> Unit,
     onCategory: (Long?) -> Unit,
-    onToggleStatus: (String) -> Unit,
-    onClearStatuses: () -> Unit,
     onMore: () -> Unit
 ) {
     val filter = state.filter
@@ -594,45 +628,6 @@ private fun FilterChipsRow(
                         }
                     )
                 }
-            }
-        }
-
-        // 状态（多选）
-        Box {
-            var open by remember { mutableStateOf(false) }
-            val count = filter.statuses.size
-            FilterChip(
-                selected = count > 0,
-                onClick = { open = true },
-                label = {
-                    Text(
-                        when (count) {
-                            0 -> "全部状态"
-                            1 -> DetailStatus.label(filter.statuses.first())
-                            else -> "已选 $count 个状态"
-                        }
-                    )
-                }
-            )
-            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                listOf(DetailStatus.PENDING, DetailStatus.COLLECTED, DetailStatus.FAILED).forEach { status ->
-                    DropdownMenuItem(
-                        text = {
-                            val used = state.statuses.firstOrNull { it.first == status }?.second
-                            Text(if (used != null) "${DetailStatus.label(status)}（$used）" else DetailStatus.label(status))
-                        },
-                        leadingIcon = { CheckSlot(status in filter.statuses) },
-                        onClick = { onToggleStatus(status) }
-                    )
-                }
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text("清除状态筛选") },
-                    onClick = {
-                        onClearStatuses()
-                        open = false
-                    }
-                )
             }
         }
 
@@ -715,45 +710,69 @@ private fun SearchHistoryCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(
+            modifier = Modifier.padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = "最近搜索",
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = onClearAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text("全部清空", style = MaterialTheme.typography.labelSmall)
-                }
+                Text(
+                    text = "清空",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClearAll)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+            Spacer(Modifier.height(2.dp))
+
+            // 单行横滑：记录再多卡片也只是一条的高度，不再往下堆成一面墙
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 history.forEach { keyword ->
                     Row(
                         modifier = Modifier
-                            .background(
-                                MaterialTheme.colorScheme.surface,
-                                RoundedCornerShape(999.dp)
-                            )
-                            .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .clickable { onPick(keyword) }
+                            .padding(start = 12.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = keyword,
                             style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier
-                                .heightIn(min = 36.dp)
-                                .clickable { onPick(keyword) }
-                                .padding(top = 10.dp)
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 160.dp)
                         )
-                        IconButton(onClick = { onRemove(keyword) }) {
+                        Spacer(Modifier.width(2.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable { onRemove(keyword) },
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 Icons.Outlined.Close,
                                 contentDescription = "删除该记录",
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(12.dp),
                                 tint = MaterialTheme.colorScheme.outline
                             )
                         }

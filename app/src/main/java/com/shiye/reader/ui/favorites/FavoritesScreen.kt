@@ -1,5 +1,6 @@
 package com.shiye.reader.ui.favorites
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -23,6 +25,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -31,6 +34,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,18 +42,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.shiye.reader.data.ArticleListItem
 import com.shiye.reader.data.UndoStore
 import com.shiye.reader.ui.articles.ArticleCard
 import com.shiye.reader.ui.common.ArticleListSkeleton
 import com.shiye.reader.ui.common.EmptyState
 import com.shiye.reader.ui.common.ErrorState
+import com.shiye.reader.ui.common.FadingScrollbar
 import com.shiye.reader.ui.common.ListEntrance
 import com.shiye.reader.ui.common.ShiyeIcons
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
- * 收藏 tab：和文章列表同一套卡片样式（[ArticleCard] + 细分割线 + 错位淡入），
- * 但不带任何筛选 —— 就是「按收藏时间倒序」的一条线。
+ * 书架 tab：上面一个「收藏 / 最近阅读」分段，两段都用同一套卡片样式
+ * （[ArticleCard] + 细分割线 + 错位淡入），都不带筛选 —— 就是一条线。
+ *
+ * 收藏是「我主动存的」，按收藏时间倒序、可以分页；最近阅读是「我打开过的」，
+ * 存在本地偏好里、最多 50 条、不需要分页。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,8 +71,9 @@ fun FavoritesScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val pendingUndo by UndoStore.pending.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
-    // 从收藏进详情页删除后，撤销入口挂在收藏页自己身上（和文章列表一致）
+    // 从书架进详情页删除后，撤销入口挂在这里（和文章列表一致）
     LaunchedEffect(pendingUndo) {
         val pending = pendingUndo ?: return@LaunchedEffect
         val result = snackbarHostState.showSnackbar(
@@ -83,6 +94,8 @@ fun FavoritesScreen(
         snackbarHostState.showSnackbar(message)
     }
 
+    val recentMode = state.section == FavoritesViewModel.Section.RECENT
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = MaterialTheme.colorScheme.background,
@@ -91,7 +104,7 @@ fun FavoritesScreen(
                 title = {
                     Column {
                         Text(
-                            text = "收藏",
+                            text = "书架",
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
                         )
                         val subtitle = state.dbEntry?.displayName
@@ -116,21 +129,63 @@ fun FavoritesScreen(
                 .padding(padding)
                 .fillMaxSize()
         ) {
-            ResultHeader(total = state.total, hasDb = state.hasDb)
+            // 没导库时两个分段都没内容可看，整行收起（和文章页筛选行同一套规矩）
+            if (state.hasDb) {
+                SectionSwitch(
+                    section = state.section,
+                    showClear = recentMode && state.recent.isNotEmpty(),
+                    onSelect = viewModel::selectSection,
+                    onClear = {
+                        viewModel.clearRecent()
+                        scope.launch {
+                            snackbarHostState.showSnackbar("已清除最近阅读记录")
+                        }
+                    }
+                )
+            }
+
+            BookHeader(
+                total = if (recentMode) state.recent.size else state.total,
+                hasDb = state.hasDb,
+                recentMode = recentMode
+            )
 
             Box(modifier = Modifier.weight(1f)) {
                 when {
-                    // 首次加载（还没有任何数据）时才出骨架屏；之后刷新只在顶部走细进度条
-                    state.loading && state.items.isEmpty() && state.hasDb -> ArticleListSkeleton(
-                        modifier = Modifier.fillMaxSize()
-                    )
-
                     !state.hasDb -> EmptyState(
                         icon = ShiyeIcons.Storage,
                         title = "还没有数据库",
                         message = "导入一个由拾页采集平台导出的 .db 文件，就能离线翻阅并收藏里面的文章。",
                         actionLabel = "去导入数据库",
                         onAction = onGoToDatabases
+                    )
+
+                    recentMode -> when {
+                        state.recentLoading && state.recent.isEmpty() -> ArticleListSkeleton(
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        state.isRecentEmpty -> EmptyState(
+                            icon = ShiyeIcons.MenuBook,
+                            title = "还没有阅读记录",
+                            message = "打开任意一篇文章，这里会自动记下最近读过的，最多保留 50 篇。"
+                        )
+
+                        else -> BookList(
+                            items = state.recent,
+                            hasMore = false,
+                            loadingMore = false,
+                            refreshing = false,
+                            entranceKey = FavoritesViewModel.Section.RECENT,
+                            onOpenArticle = onOpenArticle,
+                            onLoadMore = {},
+                            progressById = state.recentProgress
+                        )
+                    }
+
+                    // 首次加载（还没有任何数据）时才出骨架屏；之后刷新只在顶部走细进度条
+                    state.loading && state.items.isEmpty() -> ArticleListSkeleton(
+                        modifier = Modifier.fillMaxSize()
                     )
 
                     state.error != null && state.items.isEmpty() -> ErrorState(
@@ -144,8 +199,12 @@ fun FavoritesScreen(
                         message = "在文章详情页点「收藏」，收藏过的文章会按收藏时间倒序排在这里。"
                     )
 
-                    else -> FavoriteList(
-                        state = state,
+                    else -> BookList(
+                        items = state.items,
+                        hasMore = state.hasMore,
+                        loadingMore = state.loadingMore,
+                        refreshing = state.refreshing,
+                        entranceKey = FavoritesViewModel.Section.FAVORITES,
                         onOpenArticle = onOpenArticle,
                         onLoadMore = viewModel::loadMore
                     )
@@ -155,8 +214,45 @@ fun FavoritesScreen(
     }
 }
 
+/**
+ * 「收藏 / 最近阅读」两个分段。用 FilterChip 而不是 M3 的分段按钮：
+ * 整个 app 的筛选项都是这个样子，这里没必要引一套新控件。
+ */
 @Composable
-private fun ResultHeader(total: Int?, hasDb: Boolean) {
+private fun SectionSwitch(
+    section: FavoritesViewModel.Section,
+    showClear: Boolean,
+    onSelect: (FavoritesViewModel.Section) -> Unit,
+    onClear: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 8.dp, top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterChip(
+            selected = section == FavoritesViewModel.Section.FAVORITES,
+            onClick = { onSelect(FavoritesViewModel.Section.FAVORITES) },
+            label = { Text("收藏") }
+        )
+        FilterChip(
+            selected = section == FavoritesViewModel.Section.RECENT,
+            onClick = { onSelect(FavoritesViewModel.Section.RECENT) },
+            label = { Text("最近阅读") }
+        )
+        Spacer(Modifier.weight(1f))
+        if (showClear) {
+            TextButton(onClick = onClear) {
+                Text("清除", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BookHeader(total: Int?, hasDb: Boolean, recentMode: Boolean) {
     if (!hasDb) return
     Row(
         modifier = Modifier
@@ -171,7 +267,7 @@ private fun ResultHeader(total: Int?, hasDb: Boolean) {
         )
         Spacer(Modifier.weight(1f))
         Text(
-            text = "按收藏时间倒序",
+            text = if (recentMode) "最近打开的排在最前" else "按收藏时间倒序",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -179,15 +275,22 @@ private fun ResultHeader(total: Int?, hasDb: Boolean) {
 }
 
 @Composable
-private fun FavoriteList(
-    state: FavoritesViewModel.UiState,
+private fun BookList(
+    items: List<ArticleListItem>,
+    hasMore: Boolean,
+    loadingMore: Boolean,
+    refreshing: Boolean,
+    entranceKey: FavoritesViewModel.Section,
     onOpenArticle: (Long) -> Unit,
-    onLoadMore: () -> Unit
+    onLoadMore: () -> Unit,
+    /** 只有最近阅读会传：卡片底部显示「读到 37%」 */
+    progressById: Map<Long, Float> = emptyMap()
 ) {
     val listState = rememberLazyListState()
-    var entranceWindow by remember { mutableStateOf(true) }
+    var entranceWindow by remember(entranceKey) { mutableStateOf(true) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(entranceKey) {
+        entranceWindow = true
         delay(900)
         entranceWindow = false
     }
@@ -195,11 +298,11 @@ private fun FavoriteList(
     val shouldLoadMore by remember {
         derivedStateOf {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            state.items.isNotEmpty() && lastVisible >= state.items.size - 6
+            items.isNotEmpty() && lastVisible >= items.size - 6
         }
     }
-    LaunchedEffect(shouldLoadMore, state.hasMore, state.items.size) {
-        if (shouldLoadMore && state.hasMore) onLoadMore()
+    LaunchedEffect(shouldLoadMore, hasMore, items.size) {
+        if (shouldLoadMore && hasMore) onLoadMore()
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -207,7 +310,7 @@ private fun FavoriteList(
             state = listState,
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
-            itemsIndexed(state.items, key = { _, item -> item.id }) { index, item ->
+            itemsIndexed(items, key = { _, item -> item.id }) { index, item ->
                 Column(modifier = Modifier.animateItem()) {
                     ListEntrance(index = index, enabled = entranceWindow) {
                         ArticleCard(
@@ -217,10 +320,11 @@ private fun FavoriteList(
                             selectionMode = false,
                             onClick = { onOpenArticle(item.id) },
                             onLongClick = { onOpenArticle(item.id) },
-                            modifier = Modifier.padding(horizontal = 10.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            readProgress = progressById[item.id]
                         )
                     }
-                    if (index < state.items.lastIndex) {
+                    if (index < items.lastIndex) {
                         HorizontalDivider(
                             modifier = Modifier.padding(start = 24.dp, end = 24.dp),
                             thickness = 0.6.dp,
@@ -229,7 +333,7 @@ private fun FavoriteList(
                     }
                 }
             }
-            if (state.loadingMore) {
+            if (loadingMore) {
                 item {
                     LinearProgressIndicator(
                         modifier = Modifier
@@ -239,10 +343,10 @@ private fun FavoriteList(
                     )
                 }
             }
-            if (!state.hasMore && state.items.size > 12) {
+            if (!hasMore && items.size > 12) {
                 item {
                     Text(
-                        text = "已经到底了 · 共 ${state.items.size} 篇",
+                        text = "已经到底了 · 共 ${items.size} 篇",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.outline,
                         modifier = Modifier
@@ -253,7 +357,7 @@ private fun FavoriteList(
                 }
             }
         }
-        if (state.refreshing) {
+        if (refreshing) {
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -261,5 +365,11 @@ private fun FavoriteList(
                 color = MaterialTheme.colorScheme.primary
             )
         }
+        FadingScrollbar(
+            state = listState,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 2.dp, top = 6.dp, bottom = 6.dp)
+        )
     }
 }

@@ -31,6 +31,13 @@ class ArticlesViewModel(
     private val savedState: SavedStateHandle
 ) : AndroidViewModel(app) {
 
+    /**
+     * 批量收藏的结果，交给列表页弹一次 Snackbar。
+     * [added] 只含「这次真正加进去」的 id —— 撤销就按它删，不会误伤本来就收藏着的；
+     * [skipped] 是所选里已经收藏过的那些（它们的时间戳没被改，收藏列表顺序不受影响）。
+     */
+    data class FavoriteDone(val added: Set<Long>, val skipped: Int)
+
     data class UiState(
         val items: List<ArticleListItem> = emptyList(),
         val filter: ArticleFilter = ArticleFilter(),
@@ -41,9 +48,9 @@ class ArticlesViewModel(
         val total: Int? = null,
         val sites: List<SiteRef> = emptyList(),
         val categories: List<CategoryRef> = emptyList(),
-        val statuses: List<Pair<String, Int>> = emptyList(),
         val selectionMode: Boolean = false,
         val selection: Set<Long> = emptySet(),
+        val favoriteDone: FavoriteDone? = null,
         val searchOpen: Boolean = false,
         val searchInput: String = "",
         val dbEntry: DbEntry? = null,
@@ -60,6 +67,7 @@ class ArticlesViewModel(
     private var loadJob: Job? = null
     private var moreJob: Job? = null
     private var searchJob: Job? = null
+    private var favoriteJob: Job? = null
     private var generation = 0
 
     init {
@@ -166,7 +174,6 @@ class ArticlesViewModel(
     private fun refreshOptions() {
         viewModelScope.launch {
             LibraryRepository.sites().onSuccess { list -> _state.update { it.copy(sites = list) } }
-            LibraryRepository.statuses().onSuccess { list -> _state.update { it.copy(statuses = list) } }
             refreshCategories()
         }
     }
@@ -231,14 +238,6 @@ class ArticlesViewModel(
 
     fun setCategory(categoryId: Long?) = applyFilter(_state.value.filter.copy(categoryId = categoryId))
 
-    fun toggleStatus(status: String) {
-        val current = _state.value.filter
-        val next = if (status in current.statuses) current.statuses - status else current.statuses + status
-        applyFilter(current.copy(statuses = next))
-    }
-
-    fun setStatuses(statuses: Set<String>) = applyFilter(_state.value.filter.copy(statuses = statuses))
-
     fun setArticleRange(from: LocalDate?, to: LocalDate?) = applyFilter(
         _state.value.filter.copy(
             articleFrom = from?.let { TimeText.dayStartIso(it) },
@@ -301,7 +300,6 @@ class ArticlesViewModel(
         savedState["f_query"] = filter.query
         savedState["f_site"] = filter.siteId
         savedState["f_category"] = filter.categoryId
-        savedState["f_statuses"] = filter.statuses.toList()
         savedState["f_articleFrom"] = filter.articleFrom
         savedState["f_articleTo"] = filter.articleToExclusive
         savedState["f_createdFrom"] = filter.createdFrom
@@ -318,7 +316,6 @@ class ArticlesViewModel(
             query = savedState.get<String>("f_query") ?: "",
             siteId = savedState.get<Long>("f_site"),
             categoryId = savedState.get<Long>("f_category"),
-            statuses = savedState.get<List<String>>("f_statuses")?.toSet() ?: emptySet(),
             articleFrom = savedState.get<String>("f_articleFrom"),
             articleToExclusive = savedState.get<String>("f_articleTo"),
             createdFrom = savedState.get<String>("f_createdFrom"),
@@ -349,6 +346,47 @@ class ArticlesViewModel(
         _state.update { it.copy(selectionMode = false, selection = emptySet()) }
     }
 
+    /**
+     * 批量收藏所选。已收藏的跳过（不刷新收藏时间、不打乱收藏列表顺序），
+     * 结果留在 [UiState.favoriteDone] 里由列表页弹提示条，可撤销本次新增的那些。
+     */
+    fun favoriteSelected() {
+        val ids = _state.value.selection
+        if (ids.isEmpty() || favoriteJob?.isActive == true) return
+        favoriteJob = viewModelScope.launch {
+            LibraryRepository.favoriteMany(ids).fold(
+                onSuccess = { added ->
+                    // 一条都没加说明选中的本来就都收藏过了，提示条改成「已全部收藏」
+                    _state.update { s ->
+                        s.copy(
+                            selectionMode = false,
+                            selection = emptySet(),
+                            favoriteDone = FavoriteDone(added.toSet(), ids.size - added.size)
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    // 失败不退选择模式：多半是一时的（库被占用），留在原地再点一次就行
+                    _state.update { it.copy(error = e.friendly()) }
+                }
+            )
+        }
+    }
+
+    fun undoFavorite(ids: Set<Long>) {
+        clearFavoriteDone()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            LibraryRepository.unfavorite(ids).onFailure { e ->
+                _state.update { it.copy(error = e.friendly()) }
+            }
+        }
+    }
+
+    fun clearFavoriteDone() {
+        _state.update { it.copy(favoriteDone = null) }
+    }
+
     fun deleteSelected() {
         val ids = _state.value.selection
         if (ids.isEmpty()) return
@@ -356,6 +394,8 @@ class ArticlesViewModel(
             LibraryRepository.deleteWithUndo(ids).fold(
                 onSuccess = { undo ->
                     UndoStore.offer(undo)
+                    Prefs.forgetReadingPositions(ids)
+                    Prefs.forgetRecentReads(ids)
                     _state.update { s ->
                         s.copy(
                             items = s.items.filterNot { it.id in ids },

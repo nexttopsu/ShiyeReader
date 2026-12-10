@@ -75,8 +75,30 @@ object ArticleDao {
         return Page(if (hasMore) rows.subList(0, limit) else rows, hasMore)
     }
 
-    fun count(db: SQLiteDatabase, filter: ArticleFilter): Int {
-        val where = StringBuilder()
+    /**
+     * 按一组 id 取列表项，返回顺序跟传入的 ids 一致。
+     *
+     * SQL 的 `IN` 不保证顺序，所以这里在内存里按 ids 重新排一遍 —— 调用方（最近阅读）
+     * 就是靠这个顺序表达「谁先打开」。查不到的 id（文章已被删）自然被跳过。
+     * 分批 100 是为了避开 SQLite 的绑定变量上限，和 [favoriteMany] 同一套写法。
+     */
+    fun byIds(db: SQLiteDatabase, ids: List<Long>): List<ArticleListItem> {
+        if (ids.isEmpty()) return emptyList()
+        val found = HashMap<Long, ArticleListItem>(ids.size)
+        ids.chunked(100).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            val sql = "SELECT $LIST_COLUMNS $FROM_LIST WHERE a.id IN ($placeholders)"
+            db.rawQuery(sql, chunk.map { it.toString() }.toTypedArray()).use { c ->
+                while (c.moveToNext()) {
+                    val item = mapItem(c)
+                    found[item.id] = item
+                }
+            }
+        }
+        return ids.mapNotNull { found[it] }
+    }
+
+    fun count(db: SQLiteDatabase, filter: ArticleFilter): Int {        val where = StringBuilder()
         val args = mutableListOf<String>()
         buildWhere(where, args, filter)
         val sql = "SELECT COUNT(*) FROM article a WHERE 1=1 $where"
@@ -132,12 +154,6 @@ object ArticleDao {
         f.categoryId?.let {
             out.append(" AND a.categoryId = ?")
             args += it.toString()
-        }
-        if (f.statuses.isNotEmpty()) {
-            out.append(" AND a.detailStatus IN (")
-            out.append(f.statuses.joinToString(",") { "?" })
-            out.append(")")
-            f.statuses.forEach { args += it }
         }
         f.articleFrom?.let {
             out.append(" AND a.articleTime >= ?")
@@ -270,19 +286,6 @@ object ArticleDao {
         return out
     }
 
-    fun statuses(db: SQLiteDatabase): List<Pair<String, Int>> {
-        val out = mutableListOf<Pair<String, Int>>()
-        db.rawQuery(
-            "SELECT detailStatus, COUNT(*) FROM article WHERE detailStatus IS NOT NULL GROUP BY detailStatus ORDER BY 2 DESC",
-            null
-        ).use { c ->
-            while (c.moveToNext()) {
-                c.getStringOrNull(0)?.let { out += it to c.getInt(1) }
-            }
-        }
-        return out
-    }
-
     fun articleCount(db: SQLiteDatabase): Int {
         db.rawQuery("SELECT COUNT(*) FROM article", null).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
@@ -338,6 +341,75 @@ object ArticleDao {
                 arrayOf<Any>(id)
             )
         }
+    }
+
+    /**
+     * 批量收藏：只补充「还没收藏」的那些，已收藏的原样跳过。
+     *
+     * 这里刻意不用 `INSERT OR REPLACE`（单条收藏用的就是它）—— 那会把已收藏的
+     * `favoritedAt` 刷新成现在，于是一次「全选 + 收藏」就把收藏列表的顺序整个打乱，
+     * 用户看到的是一堆老文章突然跑到最前面。返回本次真正新增的 id（供提示与撤销）。
+     *
+     * 整批在一个事务里，`IN (...)` 按 100 条分批，避免撞上 SQLite 的绑定变量上限。
+     */
+    fun favoriteMany(db: SQLiteDatabase, ids: Collection<Long>): List<Long> {
+        if (ids.isEmpty()) return emptyList()
+        ensureFavoriteTable(db)
+        val unique = ids.toSet()
+        val now = TimeText.nowIso()
+        val added = mutableListOf<Long>()
+        db.beginTransaction()
+        try {
+            val existing = mutableSetOf<Long>()
+            unique.chunked(100).forEach { chunk ->
+                val sql = "SELECT articleId FROM $FAVORITE_TABLE " +
+                    "WHERE articleId IN (${chunk.joinToString(",") { "?" }})"
+                db.rawQuery(sql, chunk.map { it.toString() }.toTypedArray()).use { c ->
+                    while (c.moveToNext()) existing += c.getLong(0)
+                }
+            }
+            val fresh = unique.filterNot { it in existing }
+            if (fresh.isNotEmpty()) {
+                val stmt = db.compileStatement(
+                    "INSERT INTO $FAVORITE_TABLE (articleId, favoritedAt) VALUES (?, ?)"
+                )
+                stmt.use {
+                    fresh.forEach { id ->
+                        it.clearBindings()
+                        it.bindLong(1, id)
+                        it.bindString(2, now)
+                        it.executeInsert()
+                        added += id
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return added
+    }
+
+    /** 批量取消收藏（批量收藏的撤销用），同样按 100 条分批 */
+    fun unfavorite(db: SQLiteDatabase, ids: Collection<Long>): Int {
+        if (ids.isEmpty() || !hasFavoriteTable(db)) return 0
+        var removed = 0
+        db.beginTransaction()
+        try {
+            ids.toSet().chunked(100).forEach { chunk ->
+                val sql = "DELETE FROM $FAVORITE_TABLE " +
+                    "WHERE articleId IN (${chunk.joinToString(",") { "?" }})"
+                val stmt = db.compileStatement(sql)
+                stmt.use {
+                    chunk.forEachIndexed { index, id -> it.bindLong(index + 1, id) }
+                    removed += it.executeUpdateDelete()
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return removed
     }
 
     /**

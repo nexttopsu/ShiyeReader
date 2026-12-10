@@ -70,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -82,19 +83,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shiye.reader.data.ArticleDetail
+import com.shiye.reader.data.AppDatabase
 import com.shiye.reader.data.FontScale
 import com.shiye.reader.data.ParseMode
 import com.shiye.reader.data.Prefs
+import com.shiye.reader.data.ReadingPosition
 import com.shiye.reader.data.TimeText
 import com.shiye.reader.data.splitSentenceParagraphs
 import com.shiye.reader.ui.common.ErrorState
+import com.shiye.reader.ui.common.FadingScrollbar
 import com.shiye.reader.ui.common.ShimmerBox
 import com.shiye.reader.ui.common.StatusLabel
 import com.shiye.reader.ui.theme.readingGap
 import com.shiye.reader.ui.theme.readingStyle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import com.shiye.reader.ui.common.ShiyeIcons
 import com.shiye.reader.ui.html.Html
 import com.shiye.reader.ui.html.HtmlBlock
@@ -106,6 +114,90 @@ import com.shiye.reader.ui.html.HtmlBody
  * 只要保证跨一项的步子远大于触发阈值（28dp / 40dp）即可。
  */
 private const val ITEM_STEP = 1200f
+
+/** 正文之前的固定项数：信息条 + 分隔线 */
+private const val HEAD_ITEMS = 2
+
+/** 正文之后的固定项数：页脚 + 给操作条留的底部留白 */
+private const val TAIL_ITEMS = 2
+
+/** 滚动停手多久之后记一次位置。滚动过程中每帧写盘没有意义，停稳一次就够 */
+private const val SAVE_DELAY_MS = 400L
+
+/**
+ * 把上次记下的位置换算成这次列表里的落点（下标, 项内偏移）。
+ *
+ * 条目总数一致（绝大多数情况）时直接用原下标和偏移，落点就是半路关掉时的那一屏；
+ * 不一致说明正文分段变了 —— 切过解析方式、或文章被重新采集过。这时按「读过的比例」
+ * 等比换算，宁可差几段，也不能把读了一半的人直接扔回页首。
+ */
+internal fun resumeAt(saved: ReadingPosition?, contentCount: Int): Pair<Int, Int> {
+    if (saved == null || contentCount <= 0) return 0 to 0
+    val lastContentIndex = HEAD_ITEMS + contentCount - 1
+    val total = contentCount + HEAD_ITEMS + TAIL_ITEMS
+    if (saved.total == total) {
+        return saved.index.coerceIn(0, lastContentIndex) to saved.offset.coerceAtLeast(0)
+    }
+    val savedContent = (saved.total - HEAD_ITEMS - TAIL_ITEMS).coerceAtLeast(1)
+    val savedIndex = (saved.index - HEAD_ITEMS).coerceIn(0, savedContent - 1)
+    val target = (savedIndex.toFloat() / savedContent * contentCount).toInt()
+    return (HEAD_ITEMS + target).coerceIn(0, lastContentIndex) to 0
+}
+
+/**
+ * 已读比例 0~1，给「最近阅读」卡片显示「读到 37%」。
+ *
+ * 分母用的是记录当时的总项数（[ReadingPosition.total]），所以切过字号或换过解析方式
+ * 之后比例会有点偏差 —— 那是一条历史快照，本来只用来给个大致印象，不追求精确到段。
+ * 项内偏移（[ReadingPosition.offset]）也算不进去：每段高度差得太多，硬加只会假装精确。
+ *
+ * 没有位置记录时返回 null：停在页首的位置会被主动清掉（见 `Prefs.saveReadingPosition`），
+ * 所以「点进去但一个字没读」的文章本来就没有进度可显示。
+ */
+internal fun readFraction(saved: ReadingPosition?): Float? {
+    if (saved == null) return null
+    val readable = (saved.total - HEAD_ITEMS - TAIL_ITEMS).coerceAtLeast(1)
+    // 下标落在正文第一项时已经算读了一点点（否则第一篇永远显示 0%，看着像没生效）
+    val read = (saved.index - HEAD_ITEMS + 1).coerceIn(0, readable)
+    // 还没进正文（只滑过信息条）就当没有进度：宁可少显示，也不给「读到 0%/1%」这种噪音
+    if (read <= 0) return null
+    return read.toFloat() / readable
+}
+
+/**
+ * 把「读到哪儿」持续记下来。挂在详情页正文列表上，页面销毁就跟着结束。
+ *
+ * 只在滚动停下来 [SAVE_DELAY_MS] 毫秒后写一次（`collectLatest` 会在新位置到来时
+ * 取消上一个还在 delay 的任务，等于天然防抖）；退出时补记一次当前真实位置 ——
+ * 半路按返回键时最后那次待写的位置往往正好被取消掉，不补的话会退回上一次停手的地方。
+ */
+@Composable
+private fun TrackReadingPosition(
+    listState: LazyListState,
+    dbKey: String?,
+    articleId: Long,
+    itemCount: Int,
+    saveEnabled: () -> Boolean
+) {
+    val total = itemCount + HEAD_ITEMS + TAIL_ITEMS
+    LaunchedEffect(listState, dbKey, articleId, total) {
+        fun snapshot() = ReadingPosition(
+            index = listState.firstVisibleItemIndex,
+            offset = listState.firstVisibleItemScrollOffset,
+            total = total
+        )
+        try {
+            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                .collectLatest {
+                    delay(SAVE_DELAY_MS)
+                    if (saveEnabled()) Prefs.saveReadingPosition(dbKey, articleId, snapshot())
+                }
+        } finally {
+            // 取消（离开页面、进程被杀）时补一次；读位置和写偏好都不是挂起操作，可以在 finally 里做
+            if (saveEnabled()) Prefs.saveReadingPosition(dbKey, articleId, snapshot())
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -124,7 +216,6 @@ fun ArticleDetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var fontMenu by remember { mutableStateOf(false) }
     var showParseDialog by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
 
     // 悬浮操作条：向下阅读时收起，明确往回滑才浮现。
     // 这里是按 dp 累计而不是按单帧像素判断 —— 原先阈值只有 4px（约 1.3dp），
@@ -134,49 +225,35 @@ fun ArticleDetailScreen(
     // 正文换成 LazyColumn 后没有 ScrollState 的 value/maxValue 了，这里用
     // 「首条可见项下标 × 近似项高 + 项内偏移」拼一个单调递增的虚拟位置来算位移：
     // 跨项跳变的步子（ITEM_STEP）远大于触发阈值，方向不会判错。
+    // 列表还没建起来（正文在解析）时这段自然不跑，条子保持露出。
     var actionsVisible by remember { mutableStateOf(true) }
     val density = LocalDensity.current
     val revealAt = with(density) { 40.dp.toPx() }
     val hideAt = with(density) { 28.dp.toPx() }
-    LaunchedEffect(listState, revealAt, hideAt) {
-        var last = listState.firstVisibleItemIndex * ITEM_STEP +
-            listState.firstVisibleItemScrollOffset
-        var backward = 0f
-        var forward = 0f
-        snapshotFlow {
-            listState.firstVisibleItemIndex * ITEM_STEP + listState.firstVisibleItemScrollOffset
-        }.collect { pos ->
-            val delta = (pos - last).toFloat()
-            last = pos
-            when {
-                // 首尾常驻：滚到顶或读到底不用回滑就能操作
-                !listState.canScrollBackward || !listState.canScrollForward -> {
-                    backward = 0f
-                    forward = 0f
-                    actionsVisible = true
-                }
 
-                delta > 0f -> {
-                    backward = 0f
-                    forward += delta
-                    if (forward >= hideAt) {
-                        actionsVisible = false
-                        forward = 0f
-                    }
-                }
+    // 删除成功后这一页就要被 pop 掉，正文列表随之销毁、临死前还会「补记一次位置」——
+    // 不拦住的话，刚被删掉的文章位置又被写回去了。这个标志只服务那一瞬间。
+    val removed = remember { mutableStateOf(false) }
 
-                delta < 0f -> {
-                    forward = 0f
-                    backward -= delta
-                    // 连续往回滑够 40dp（约一行正文）才认为是「想重读」，露出操作条
-                    if (backward >= revealAt) {
-                        actionsVisible = true
-                        backward = 0f
-                    }
-                }
-            }
-        }
+    // 正文解析提到这一层（原来是放在正文组件里）：只有先知道「这次要渲染多少条」，
+    // 才能在第一次布局前就把列表放到上次读到的位置 —— 先组合再用 scrollToItem 纠正，
+    // 会实实在在画出半帧页首再跳过去，长文里看得很明显。
+    val detail = state.detail
+    val scheme = MaterialTheme.colorScheme
+    val body by produceState<BodyContent?>(
+        initialValue = null,
+        detail?.id,
+        detail?.rawHtml,
+        detail?.content,
+        detail?.title,
+        detail?.url,
+        scheme.primary,
+        settings.parseMode
+    ) {
+        val current = detail ?: return@produceState
+        value = withContext(Dispatchers.Default) { parseBody(current, scheme.primary, settings.parseMode) }
     }
+
     val snackbarBottom by animateDpAsState(
         targetValue = if (actionsVisible) 84.dp else 16.dp,
         label = "snackbarBottom"
@@ -287,19 +364,111 @@ fun ArticleDetailScreen(
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+            val current = detail
             when {
                 state.loading -> DetailSkeleton()
-                state.detail == null -> ErrorState(
+                current == null -> ErrorState(
                     message = state.error ?: "文章不存在",
                     onRetry = viewModel::load
                 )
-                else -> CompositionLocalProvider(LocalUriHandler provides linkHandler) {
-                    DetailContent(
-                        detail = state.detail!!,
-                        fontScale = settings.fontScale,
-                        parseMode = settings.parseMode,
-                        listState = listState
-                    )
+                else -> {
+                    // 「最近阅读」只要求打开过：不等正文解析完、也不管有没有滚动，
+                    // 一进来就记一条（在详情页待多久都不影响，重复打开只是把时间刷新）
+                    LaunchedEffect(current.id) {
+                        Prefs.markRead(AppDatabase.currentId.value, current.id)
+                    }
+                    val parsed = body
+                    if (parsed == null) {
+                        // 解析还在后台跑：先留在骨架上，别先闪一版空正文再跳位置
+                        DetailSkeleton()
+                    } else {
+                        // 上次读到哪儿（按「库 + 文章」存）。位置只在这里读一次，
+                        // 之后滚动写回来的值不会反过来影响本次落点。
+                        // key 用 id + 条目数就够了，别拿整个 parsed 当 key —— remember 会按
+                        // 结构相等比较，上千个块的 AnnotatedString 逐项比一遍是白花的开销。
+                        val dbKey = remember(current.id) { AppDatabase.currentId.value }
+                        val start = remember(current.id, parsed.itemCount) {
+                            resumeAt(Prefs.readingPosition(dbKey, current.id), parsed.itemCount)
+                        }
+                        // 关键：初始下标交给 rememberLazyListState，不是先出列表再滚过去。
+                        // 此时条目数已经定了，不会像「先按空列表置位」那样被夹到末尾。
+                        val listState = rememberLazyListState(start.first, start.second)
+                        // 从文章中间接着读，顶栏也该是收起的样子。但顶栏的高度偏移只跟滚动增量走，
+                        // 一进来就落在中间时它仍然是展开的 —— 大标题 + 正文第 25 段同时出现在屏幕上，
+                        // 看着就像「位置跳到了奇怪的地方」。这里等顶栏量出收起上限后一次性收起来，
+                        // 收起后正文区变高，但列表仍停在同一个下标上，落点不变。
+                        LaunchedEffect(listState) {
+                            if (listState.firstVisibleItemIndex <= 0) return@LaunchedEffect
+                            withTimeoutOrNull(600) {
+                                snapshotFlow { scrollBehavior.state.heightOffsetLimit }
+                                    .first { it < 0f }
+                                scrollBehavior.state.heightOffset = scrollBehavior.state.heightOffsetLimit
+                            }
+                        }
+                        TrackReadingPosition(
+                            listState = listState,
+                            dbKey = dbKey,
+                            articleId = current.id,
+                            itemCount = parsed.itemCount,
+                            saveEnabled = { !removed.value }
+                        )
+                        LaunchedEffect(listState, revealAt, hideAt) {
+                            var last = listState.firstVisibleItemIndex * ITEM_STEP +
+                                listState.firstVisibleItemScrollOffset
+                            var backward = 0f
+                            var forward = 0f
+                            snapshotFlow {
+                                listState.firstVisibleItemIndex * ITEM_STEP +
+                                    listState.firstVisibleItemScrollOffset
+                            }.collect { pos ->
+                                val delta = (pos - last).toFloat()
+                                last = pos
+                                when {
+                                    // 首尾常驻：滚到顶或读到底不用回滑就能操作
+                                    !listState.canScrollBackward || !listState.canScrollForward -> {
+                                        backward = 0f
+                                        forward = 0f
+                                        actionsVisible = true
+                                    }
+
+                                    delta > 0f -> {
+                                        backward = 0f
+                                        forward += delta
+                                        if (forward >= hideAt) {
+                                            actionsVisible = false
+                                            forward = 0f
+                                        }
+                                    }
+
+                                    delta < 0f -> {
+                                        forward = 0f
+                                        backward -= delta
+                                        // 连续往回滑够 40dp（约一行正文）才认为是「想重读」，露出操作条
+                                        if (backward >= revealAt) {
+                                            actionsVisible = true
+                                            backward = 0f
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CompositionLocalProvider(LocalUriHandler provides linkHandler) {
+                            DetailContent(
+                                detail = current,
+                                parsed = parsed,
+                                fontScale = settings.fontScale,
+                                listState = listState
+                            )
+                        }
+                        // 位置指示器：与正文共用同一个 listState，滑一下就淡入
+                        FadingScrollbar(
+                            state = listState,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .navigationBarsPadding()
+                                .padding(end = 3.dp, top = 12.dp, bottom = 12.dp)
+                        )
+                    }
                 }
             }
 
@@ -346,7 +515,10 @@ fun ArticleDetailScreen(
                 TextButton(
                     onClick = {
                         confirmDelete = false
-                        viewModel.delete(onRemoved)
+                        viewModel.delete { ids ->
+                            removed.value = true
+                            onRemoved(ids)
+                        }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 ) { Text("删除") }
@@ -426,63 +598,63 @@ private fun ParseModeDialog(
 }
 
 /** 详情页正文的解析结果：有 HTML 块就渲染块，否则退回按空行分段的纯文本 */
-private data class BodyContent(val blocks: List<HtmlBlock>, val paragraphs: List<String>)
+private data class BodyContent(val blocks: List<HtmlBlock>, val paragraphs: List<String>) {
+    /**
+     * 正文在 LazyColumn 里占多少项。空正文也占一项（那条「没有正文内容」的提示），
+     * 阅读位置的换算要按真实的项数来，否则总数对不上会被当成「分段变了」。
+     */
+    val itemCount: Int
+        get() = when {
+            blocks.isNotEmpty() -> blocks.size
+            paragraphs.isNotEmpty() -> paragraphs.size
+            else -> 1
+        }
+}
+
+/**
+ * 正文解析（纯函数，跑在 Dispatchers.Default 上）。
+ *
+ * 顺序：`content` 本身是 HTML 就用它 → 否则用 `rawHtml`（抓的可能是整页，噪声更多）
+ * → 都不是 HTML 就按空行分段当纯文本。
+ */
+private fun parseBody(detail: ArticleDetail, linkColor: Color, parseMode: ParseMode): BodyContent {
+    val source = detail.content?.takeIf { Html.looksLikeHtml(it) }
+        ?: detail.rawHtml?.takeIf { Html.looksLikeHtml(it) }
+    if (parseMode == ParseMode.SENTENCE) {
+        // 逐句分段：先把 HTML 压成纯净文本（标签全去），再「换行即分段 +
+        // 句末标点断句」。规则是硬的，不看行尾标点比例 —— 所以任何形态的
+        // 正文都不会再粘成一整块。代价是丢掉图片和样式，这是这一档的取舍。
+        val plain = if (source != null) Html.toPlainText(source) else detail.content.orEmpty()
+        val sentences = splitSentenceParagraphs(plain)
+        // 纯文本开头常把标题重复一遍，和智能分段那边一样去掉
+        val trimmed = if (sentences.firstOrNull()?.trim() == detail.title.trim()) {
+            sentences.drop(1)
+        } else {
+            sentences
+        }
+        return BodyContent(emptyList(), trimmed)
+    }
+    if (source == null) return BodyContent(emptyList(), detail.paragraphs)
+    val blocks = Html.parse(Html.bodyOf(source), linkColor, detail.url)
+    // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
+    val first = blocks.firstOrNull()
+    val trimmed = if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
+        blocks.drop(1)
+    } else {
+        blocks
+    }
+    return BodyContent(trimmed, detail.paragraphs)
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailContent(
     detail: ArticleDetail,
+    parsed: BodyContent,
     fontScale: FontScale,
-    parseMode: ParseMode,
     listState: LazyListState
 ) {
     val scheme = MaterialTheme.colorScheme
-    // 正文：优先渲染 HTML。content 是采集器整理过的正文，若它本身是 HTML 就用它；
-    // 只有 content 是纯文本时才退回 rawHtml（rawHtml 抓的可能是整页，噪声更多）。
-    val htmlSource = remember(detail.id, detail.rawHtml, detail.content) {
-        detail.content?.takeIf { Html.looksLikeHtml(it) }
-            ?: detail.rawHtml?.takeIf { Html.looksLikeHtml(it) }
-    }
-    // 解析放后台：rawHtml 可能是整页 HTML（几百 KB），写在 remember 里等于在组合期
-    // 同步跑，长页面首帧必然掉帧。解析中为 null，先留白，避免闪一下纯文本兜底。
-    val body by produceState<BodyContent?>(
-        initialValue = null,
-        htmlSource,
-        detail.title,
-        detail.url,
-        scheme.primary,
-        parseMode
-    ) {
-        value = withContext(Dispatchers.Default) {
-            val source = htmlSource
-            if (parseMode == ParseMode.SENTENCE) {
-                // 逐句分段：先把 HTML 压成纯净文本（标签全去），再「换行即分段 +
-                // 句末标点断句」。规则是硬的，不看行尾标点比例 —— 所以任何形态的
-                // 正文都不会再粘成一整块。代价是丢掉图片和样式，这是这一档的取舍。
-                val plain = if (source != null) Html.toPlainText(source) else detail.content.orEmpty()
-                val sentences = splitSentenceParagraphs(plain)
-                // 纯文本开头常把标题重复一遍，和智能分段那边一样去掉
-                val trimmed = if (sentences.firstOrNull()?.trim() == detail.title.trim()) {
-                    sentences.drop(1)
-                } else {
-                    sentences
-                }
-                BodyContent(emptyList(), trimmed)
-            } else if (source == null) {
-                BodyContent(emptyList(), detail.paragraphs)
-            } else {
-                val blocks = Html.parse(Html.bodyOf(source), scheme.primary, detail.url)
-                // rawHtml 里的一级标题和顶部 AppBar 标题重复，去掉
-                val first = blocks.firstOrNull()
-                val trimmed = if (first is HtmlBlock.Heading && first.text.text.trim() == detail.title.trim()) {
-                    blocks.drop(1)
-                } else {
-                    blocks
-                }
-                BodyContent(trimmed, detail.paragraphs)
-            }
-        }
-    }
     // 纯文本兜底分支的段间距要和 HtmlBody 保持一致，都按字号取 1em
     val bodyStyle = readingStyle(fontScale.detailSp)
     val gap = readingGap(bodyStyle)
@@ -505,42 +677,39 @@ private fun DetailContent(
                 Spacer(Modifier.height(18.dp))
             }
 
-            val parsed = body
-            if (parsed != null) {
-                if (parsed.blocks.isNotEmpty()) {
-                    items(parsed.blocks.size, key = { "block$it" }) { index ->
-                        // HtmlBody 传单个块：一列一块，等于按块渲染，不用为此再拆一层
-                        HtmlBody(listOf(parsed.blocks[index]), bodyStyle, scheme.onSurface)
-                    }
-                } else if (parsed.paragraphs.isNotEmpty()) {
-                    items(parsed.paragraphs.size, key = { "para$it" }) { index ->
-                        Text(
-                            text = parsed.paragraphs[index],
-                            style = bodyStyle,
-                            color = scheme.onSurface,
-                            modifier = Modifier.padding(bottom = gap)
-                        )
-                    }
-                } else {
-                    item(key = "empty") {
-                        Text(
-                            text = "这篇文章没有正文内容，可能还在待采集状态。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurfaceVariant
-                        )
-                    }
+            val content = parsed
+            if (content.blocks.isNotEmpty()) {
+                items(content.blocks.size, key = { "block$it" }) { index ->
+                    // HtmlBody 传单个块：一列一块，等于按块渲染，不用为此再拆一层
+                    HtmlBody(listOf(content.blocks[index]), bodyStyle, scheme.onSurface)
                 }
-                // 正文还没解析完（body == null）时不显示页脚，免得「全文完」先闪一下再被顶开
-                item(key = "footer") {
-                    Spacer(Modifier.height(28.dp))
+            } else if (content.paragraphs.isNotEmpty()) {
+                items(content.paragraphs.size, key = { "para$it" }) { index ->
                     Text(
-                        text = "— 全文完 —",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = scheme.outline,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        text = content.paragraphs[index],
+                        style = bodyStyle,
+                        color = scheme.onSurface,
+                        modifier = Modifier.padding(bottom = gap)
                     )
                 }
+            } else {
+                item(key = "empty") {
+                    Text(
+                        text = "这篇文章没有正文内容，可能还在待采集状态。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
+            }
+            item(key = "footer") {
+                Spacer(Modifier.height(28.dp))
+                Text(
+                    text = "— 全文完 —",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.outline,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
             }
             // 给悬浮操作条留出空间，避免读完时被遮住
             item(key = "tail") { Spacer(Modifier.height(92.dp)) }

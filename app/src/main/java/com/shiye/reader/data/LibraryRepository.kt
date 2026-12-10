@@ -41,7 +41,9 @@ object LibraryRepository {
 
     suspend fun categories(siteId: Long?): Result<List<CategoryRef>> = io { ArticleDao.categories(db(), siteId) }
 
-    suspend fun statuses(): Result<List<Pair<String, Int>>> = io { ArticleDao.statuses(db()) }
+    /** 按 id 列表取文章（最近阅读用），顺序跟随传入的 ids */
+    suspend fun articlesByIds(ids: List<Long>): Result<List<ArticleListItem>> =
+        io { ArticleDao.byIds(db(), ids) }
 
     suspend fun detail(id: Long): Result<ArticleDetail?> = io { ArticleDao.detail(db(), id) }
 
@@ -62,6 +64,16 @@ object LibraryRepository {
 
     suspend fun favoritePage(after: PageCursor?, limit: Int = ArticleDao.PAGE_SIZE): Result<ArticleDao.FavoritePage> =
         io { ArticleDao.favoritePage(db(), after, limit) }
+
+    /** 批量收藏：返回本次真正新增的 id（已收藏的被跳过），成功后同样广播 revision */
+    suspend fun favoriteMany(ids: Collection<Long>): Result<List<Long>> = io {
+        ArticleDao.favoriteMany(db(), ids).also { if (it.isNotEmpty()) AppDatabase.bump() }
+    }
+
+    /** 批量取消收藏（撤销批量收藏） */
+    suspend fun unfavorite(ids: Collection<Long>): Result<Int> = io {
+        ArticleDao.unfavorite(db(), ids).also { if (it > 0) AppDatabase.bump() }
+    }
 
     suspend fun favoriteCount(): Result<Int> = io { ArticleDao.favoriteCount(db()) }
 

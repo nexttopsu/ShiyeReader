@@ -166,7 +166,7 @@ fun ShiyeReaderApp(
                 if (showBottomBar) {
                     val tabs = listOf(
                         TabItem(ROUTE_ARTICLES, "文章", ShiyeIcons.MenuBook),
-                        TabItem(ROUTE_FAVORITES, "收藏", ShiyeIcons.Bookmark),
+                        TabItem(ROUTE_FAVORITES, "书架", ShiyeIcons.Bookmark),
                         TabItem(ROUTE_DATABASES, "数据库", ShiyeIcons.Storage)
                     )
                     NavigationBar {
